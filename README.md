@@ -16,13 +16,16 @@ A Home Assistant dashboard card that puts traffic, weather radar, people and ear
 
 ## Install
 
-[![Open your Home Assistant instance and open this repository inside HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=codemonkey2k5&repository=map-overlay-card&category=plugin)
+Map Overlay Card is in the HACS default list.
 
 1. Make sure [HACS](https://hacs.xyz/docs/use/) is installed.
-2. Click **Open in HACS** above. Home Assistant opens and asks to add the repository. Click **Add**, then **Download**.
-3. When HACS asks to reload, click **Reload**. (In the phone app, close and reopen the app.)
+2. In Home Assistant, open **HACS** and search for **Map Overlay Card**.
+3. Open it and click **Download**.
+4. When HACS asks to reload, click **Reload**. (In the phone app, close and reopen the app.)
 
-This card is not in the HACS default list yet, so it's added as a custom repository. The button above does that for you. To do it by hand: HACS > three-dot menu > **Custom repositories**, paste `https://github.com/codemonkey2k5/map-overlay-card`, pick type **Dashboard**, click **Add**.
+Or jump straight to it in HACS:
+
+[![Open your Home Assistant instance and open this repository inside HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=codemonkey2k5&repository=map-overlay-card&category=plugin)
 
 ### Add it to a dashboard
 
