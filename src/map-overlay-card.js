@@ -168,13 +168,20 @@ ha-card { overflow:hidden; position:relative; }
 .map.dark { background:#222; }
 .map.dark .base-tiles { filter: invert(1) hue-rotate(180deg) brightness(.9) contrast(.9); }
 .panel { position:absolute; z-index:1000; left:8px; bottom:22px; right:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;
-  background:rgba(255,255,255,.88); color:#111; border-radius:10px; padding:6px 8px; font:13px/1.2 system-ui,sans-serif; box-shadow:0 1px 4px rgba(0,0,0,.3); }
+  background:rgba(255,255,255,.88); color:#111; border-radius:10px; padding:6px 8px; font:14px/1.2 system-ui,sans-serif; box-shadow:0 1px 4px rgba(0,0,0,.3); -webkit-font-smoothing:antialiased; }
+.wrap.docked .panel { left:0; right:0; bottom:0; border-radius:0; padding:7px 12px; box-shadow:0 -1px 4px rgba(0,0,0,.3); }
+.wrap.docked .leaflet-bottom { bottom:var(--moc-bar-h, 40px); }
+.panel select { font:inherit; }
+.panel > *, .radarctl > * { flex:none; }
+.panel button.play { width:36px; padding-left:0; padding-right:0; text-align:center; }
 .dark .panel, .panel.dark { background:rgba(30,30,30,.88); color:#eee; }
 .panel button { font:inherit; border:1px solid #888; background:transparent; color:inherit; border-radius:6px; padding:3px 8px; cursor:pointer; }
 .panel button.on { background:#2a7de1; color:#fff; border-color:#2a7de1; }
 .panel label { display:flex; align-items:center; gap:4px; }
 .panel input[type=range] { width:80px; }
-.time { min-width:120px; max-width:100%; font-weight:600; font-variant-numeric:tabular-nums; overflow-wrap:break-word; }
+.time { display:inline-grid; flex:none; font-weight:600; font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1; white-space:pre; }
+.time > span { grid-area:1 / 1; }
+.sizer { visibility:hidden; height:0; overflow:hidden; user-select:none; }
 .note { position:absolute; z-index:1000; top:8px; left:50px; right:8px; background:rgba(255,235,160,.95); color:#222; padding:4px 8px;
   border-radius:6px; font:12px system-ui,sans-serif; }
 .recenter { position:absolute; z-index:1000; top:80px; left:10px; width:34px; height:34px; border-radius:4px; border:2px solid rgba(0,0,0,.2);
@@ -218,6 +225,18 @@ const LABELS = {
   radar_detail_source: "Zoomed-in radar",
 };
 const RADAR_NAMES = { nowcoast: "nowCOAST", nexrad: "NEXRAD", rainviewer: "RainViewer" };
+const TIME_FORMAT = { weekday: "short", hour: "numeric", minute: "2-digit" };
+const formatTime = (d) => d.toLocaleString([], TIME_FORMAT);
+const TIME_SAMPLES = (() => {
+  const out = new Set();
+  for (let day = 0; day < 7; day++) for (let hour = 0; hour < 24; hour++) out.add(formatTime(new Date(2026, 0, 4 + day, hour, 38)));
+  return [...out];
+})();
+function composedAncestors(node) {
+  const out = [];
+  for (let n = node?.parentNode; n; n = n.parentNode || n.host) if (n.nodeType === 1) out.push(n);
+  return out;
+}
 const radarHelper = (src, detail) => {
   if (src === "auto") {
     const d = RADAR_NAMES[detail] ? detail : DEFAULTS.radar_detail_source;
@@ -521,7 +540,7 @@ class MapOverlayCard extends HTMLElement {
   // Older HA (2024.3-2024.10) name for the same thing.
   getLayoutOptions() { return { grid_columns: 4, grid_rows: 8, grid_min_columns: 2, grid_min_rows: 4 }; }
   // HA's hui-card sets layout = "grid" when the card sits in a sections grid.
-  set layout(v) { this._layout = v; this.toggleAttribute("layout", false); if (v) this.setAttribute("layout", v); if (v === "grid") this._applyGrid(); }
+  set layout(v) { this._layout = v; this.toggleAttribute("layout", false); if (v) this.setAttribute("layout", v); if (v === "grid") this._applyGrid(); this._fitPanel(); }
   get layout() { return this._layout; }
 
   connectedCallback() { if (this._config && !this._built) requestAnimationFrame(() => this._setup()); }
@@ -568,12 +587,60 @@ class MapOverlayCard extends HTMLElement {
 
     this._pendingInit = () => this._initMap(root, mapEl, wrap);
     this._wrap = wrap;
+    this._bar = root.querySelector(".panel");
+    this._onFit = () => this._fitPanel();
+    window.addEventListener("resize", this._onFit);
+    this._fitPanel();
     this._ro = new ResizeObserver(() => {
       if (!this._map) { this._tryInit(); return; }
       this._map.invalidateSize();
     });
     this._ro.observe(wrap);
     this._ro.observe(mapEl);
+    this._fitRo = new ResizeObserver(() => {
+      const barH = this._bar.offsetHeight + "px";
+      if (wrap.style.getPropertyValue("--moc-bar-h") !== barH) wrap.style.setProperty("--moc-bar-h", barH);
+      cancelAnimationFrame(this._fitFrame);
+      this._fitFrame = requestAnimationFrame(() => this._fitPanel());
+    });
+    this._fitRo.observe(this._bar);
+    const host = composedAncestors(this).find((n) => n.localName === "hui-root");
+    if (host) for (const sel of [".header", ".tab-bar", "hui-view-container"]) { const el = host.shadowRoot.querySelector(sel); if (el) this._fitRo.observe(el); }
+    this._fitFrame = requestAnimationFrame(() => this._fitPanel());
+  }
+
+  _fitPanel() {
+    const w = this._wrap;
+    if (!this._built || !w || !this.isConnected || !this._config) return;
+    const c = this._config;
+    const up = composedAncestors(this);
+    w.classList.toggle("docked", !!c.full_height && this._layout === "panel");
+    const panel = this._layout === "panel" ? up.find((n) => n.localName === "hui-panel-view") : null;
+    if (!panel) return;
+    const options = up.slice(0, up.indexOf(panel)).find((n) => n.localName === "hui-card-options");
+    if (!options && !c.full_height) return;
+    const rect = w.getBoundingClientRect();
+    let top = rect.top + window.scrollY;
+    for (const n of up) if (n.scrollTop) top += n.scrollTop;
+    let below = this.getBoundingClientRect().bottom - rect.bottom;
+    const bar = options?.shadowRoot?.querySelector(".card-actions")?.parentElement;
+    if (options && !bar) {
+      if (!this._barPending) { this._barPending = true; Promise.resolve(options.updateComplete).then(() => { if (options.shadowRoot?.querySelector(".card-actions")) this._fitPanel(); }); }
+      return;
+    }
+    if (bar) {
+      const slot = bar.previousElementSibling;
+      if (slot && slot.style.height !== "auto") slot.style.height = "auto";
+      below += (slot ? slot.getBoundingClientRect().height - this.getBoundingClientRect().height : 0) + bar.getBoundingClientRect().height;
+      if (this._fitRo && !this._barWatched) { this._barWatched = true; this._fitRo.observe(bar); }
+    }
+    const room = Math.max(150, Math.floor(window.innerHeight - top - below));
+    let h = room;
+    if (!c.full_height) {
+      const fixed = typeof c.height === "number" ? c.height : this._cssHeight ?? (this._cssHeight = rect.height);
+      h = Math.min(room, fixed);
+    }
+    if (w.style.height !== h + "px") w.style.height = h + "px";
   }
 
   // Sections grid: rows from grid_options (default 8). "auto" = Auto height -> use height/full screen.
@@ -676,6 +743,8 @@ class MapOverlayCard extends HTMLElement {
     this._refreshTimer = this._animTimer = this._trafficTimer = null;
     this._people = new Map(); this._zones = new Map(); this._circles = new Map(); this._markers = []; this._peopleLayer = null; this._peopleSig = null;
     this._ro?.disconnect(); this._ro = null;
+    this._fitRo?.disconnect(); this._fitRo = null; this._barWatched = this._barPending = false; this._cssHeight = undefined; cancelAnimationFrame(this._fitFrame);
+    if (this._onFit) window.removeEventListener("resize", this._onFit);
     this._thawRadar();
     if (this._radarIncoming) { const leftover = this._radarIncoming; this._radarIncoming = null; this._discardRadar(leftover); }
     if (this._map) { this._map.remove(); this._map = null; }
@@ -690,7 +759,8 @@ class MapOverlayCard extends HTMLElement {
     const host = p; const grp = document.createElement("span"); grp.className = "radarctl"; p.appendChild(grp); p = grp;
     this._radarCtl = grp;
     this._playBtn = btn(this._playing ? "❚❚" : "▶", false, () => { this._playing = !this._playing; this._playBtn.textContent = this._playing ? "❚❚" : "▶"; this._restartAnim(); return false; }, "Play/pause radar");
-    this._timeEl = document.createElement("span"); this._timeEl.className = "time"; this._timeEl.textContent = "Radar loading…"; p.appendChild(this._timeEl);
+    this._playBtn.classList.add("play");
+    this._timeEl = this._buildTime(); p.appendChild(this._timeEl); this._timeStatus("Radar loading…");
     const speed = document.createElement("label"); speed.innerHTML = `Speed <select><option value="1200">0.5×</option><option value="600">1×</option><option value="300">2×</option><option value="150">4×</option></select>`;
     const sel = speed.querySelector("select"); sel.value = String(this._frameMs); if (!sel.value) { const o = new Option(`${this._frameMs}ms`, this._frameMs); sel.add(o); sel.value = String(this._frameMs); }
     sel.addEventListener("change", () => { this._frameMs = Number(sel.value); this._restartAnim(); }); p.appendChild(speed);
@@ -705,6 +775,24 @@ class MapOverlayCard extends HTMLElement {
     btn("People", c.show_people, () => this._toggle(this._peopleLayer), "People and zones");
     btn("Quakes", c.show_quakes, () => this._toggle(this._quakeLayer), "Earthquakes (USGS, last 24 h)");
   }
+
+  _buildTime() {
+    const auto = this._config.radar_source === "auto";
+    const sources = auto ? Object.values(RADAR_NAMES).map((n) => ` · ${n}`) : [""];
+    const samples = ["Radar loading…", "Radar unavailable"];
+    for (const t of TIME_SAMPLES) {
+      samples.push("Updated " + t);
+      for (const who of sources) samples.push(t + " (latest)" + who);
+    }
+    const el = document.createElement("span"); el.className = "time";
+    const sizer = document.createElement("span"); sizer.className = "sizer"; sizer.setAttribute("aria-hidden", "true");
+    sizer.textContent = samples.join("\n");
+    this._timeText = document.createElement("span");
+    el.append(sizer, this._timeText);
+    return el;
+  }
+
+  _timeStatus(text) { if (this._timeText) this._timeText.textContent = text; }
 
   _toggle(layer) { if (this._map.hasLayer(layer)) { this._map.removeLayer(layer); return false; } layer.addTo(this._map); return true; }
 
@@ -883,12 +971,12 @@ class MapOverlayCard extends HTMLElement {
       if (ac.signal.aborted || gen !== this._radarGen || this._tornDown) return;
       this._radarPending = this._radarShown;
       console.warn("map-overlay-card: radar frame list failed", e);
-      if (this._timeEl && !this._frames.length) this._timeEl.textContent = "Radar unavailable";
+      if (this._timeEl && !this._frames.length) this._timeStatus("Radar unavailable");
       return;
     }
     if (this._tornDown || !this._map || gen !== this._radarGen) return;
     const switching = this._radarShown != null && this._radarShown !== source && this._frames.length > 0;
-    if (switching && !list.length) { this._radarPending = this._radarShown; if (this._timeEl) this._timeEl.textContent = "Radar unavailable"; return; }
+    if (switching && !list.length) { this._radarPending = this._radarShown; if (this._timeEl) this._timeStatus("Radar unavailable"); return; }
     const reuse = new Map((switching ? [] : this._frames).map((f) => [f.key, f]));
     const next = list.map((f) => reuse.get(f.key) || { ...f, source, layer: this._makeLayer(f, source) });
     const showAt = switching ? this._matchFrame(next) : Math.min(this._idx, Math.max(0, next.length - 1));
@@ -948,7 +1036,7 @@ class MapOverlayCard extends HTMLElement {
     if (this._radarCtl) this._radarCtl.style.display = this._radarOn ? "" : "none";
     if (!this._radarOn && this._timeEl) {
       // Radar off: show when the map/traffic was last updated instead of a radar frame time.
-      this._timeEl.textContent = "Updated " + (this._lastUpdate || new Date()).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+      this._timeStatus("Updated " + formatTime(this._lastUpdate || new Date()));
     }
     if (!this._frames.length) return;
     this._idx = i;
@@ -956,7 +1044,7 @@ class MapOverlayCard extends HTMLElement {
     const f = this._frames[i];
     if (this._timeEl && this._radarOn) {
       const who = this._config.radar_source === "auto" && this._radarShown ? ` · ${RADAR_NAMES[this._radarShown]}` : "";
-      this._timeEl.textContent = f.time.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) + (i === this._frames.length - 1 ? " (latest)" : "") + who;
+      this._timeText.textContent = formatTime(f.time) + (i === this._frames.length - 1 ? " (latest)" : "") + who;
     }
   }
 
