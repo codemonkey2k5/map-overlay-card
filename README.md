@@ -53,7 +53,9 @@ With Radar source set to Automatic, zooming out uses RainViewer and zooming to 8
 If a radar source can't be reached or stops sending images, the card switches to the next source that covers the map center and tries the chosen one again later. Above zoom 10, NEXRAD and nowCOAST images are enlarged instead of reloaded, so radar stays visible up to the map's highest zoom. The loop waits for each frame to finish loading before showing it.
 
 ### Forecast
-With the Forecast button on, the map zooms out to the Forecast zoom level if it is closer than that. Turning Forecast off returns to the earlier view unless you moved or zoomed the map in between. The label shows how far ahead each frame is, for example "in 2h 30m".
+Turn on **Forecast button** to add a Forecast button next to Radar. It plays simulated radar from the NOAA RRFS model, with images from [Forecast Eagle](https://forecasteagle.com/rrfs/conus/refc). Coverage is the continental US (CONUS) only. While Forecast is on, the regular radar is off.
+
+When you turn Forecast on, the map zooms out to the Forecast zoom level if it is closer than that. Turning Forecast off returns to the earlier view unless you moved or zoomed the map in between. The label shows how far ahead each frame is, for example "in 2h 30m".
 
 ### Traffic flow
 ![Traffic flow](docs/images/traffic-flow.png)

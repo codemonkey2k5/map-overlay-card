@@ -624,8 +624,6 @@ const ForecastLayer = L.Layer.extend({
   },
 });
 
-// Coarse radar images that cover the area a zoom-out reveals, drawn under the
-// tiles already loaded until the frame at the new zoom is complete.
 function coarseRadar(frame, map, zoom, center) {
   const layer = frame.layer, size = map.getSize();
   const native = Math.min(zoom, layer.options.maxNativeZoom ?? zoom);
@@ -682,7 +680,6 @@ const RadarBackdrop = L.Layer.extend({
   },
   _animateZoom(e) {
     const map = this._map, c = this._canvas;
-    // Lay the canvas out for the wider of the two views so a zoom-out is covered edge to edge.
     const wide = Math.min(map.getZoom(), e.zoom);
     this._frame(e.center, wide);
     const place = (center, zoom) => {
@@ -710,7 +707,7 @@ const RadarBackdrop = L.Layer.extend({
     const at = (ll) => map.project(ll, this._zoom).subtract(origin).subtract(this._origin);
     const rect = (nw, se) => { const p = at(nw), q = at(se); return [p.x, p.y, q.x - p.x, q.y - p.y]; };
     const seen = (r) => r[0] + r[2] > 0 && r[1] + r[3] > 0 && r[0] < c.width && r[1] < c.height;
-    const put = (g, img, r) => { try { g.drawImage(img, ...r); } catch (e) { /* skip a tile that cannot be drawn */ } };
+    const put = (g, img, r) => { try { g.drawImage(img, ...r); } catch (e) {} };
     const { coarse, tiles } = this.paint();
     for (const [img, nw, se] of coarse) { const r = rect(nw, se); if (seen(r)) put(ctx, img, r); }
     const shown = tiles.map(([img, nw, se, z]) => [img, rect(nw, se), z]).filter(([, r]) => seen(r));
@@ -722,7 +719,6 @@ const RadarBackdrop = L.Layer.extend({
     g.globalCompositeOperation = "source-over";
     g.clearRect(0, 0, top.width, top.height);
     for (const [img, r] of shown) { g.clearRect(...r); put(g, img, r); }
-    // Fade the outer edges of the loaded tiles so they blend into the coarse image.
     const has = (x, y, z) => shown.some(([, r, zz]) => zz === z && x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]);
     const fades = [];
     for (const [, r, z] of shown) {
@@ -742,7 +738,6 @@ const RadarBackdrop = L.Layer.extend({
     g.globalCompositeOperation = "destination-out";
     fade(g, 1, 0);
     for (const [, r] of shown) ctx.clearRect(...r);
-    // Put the coarse image back under the faded edges.
     const edge = (this._edge ||= document.createElement("canvas"));
     if (edge.width !== c.width || edge.height !== c.height) { edge.width = c.width; edge.height = c.height; }
     const eg = edge.getContext("2d");
