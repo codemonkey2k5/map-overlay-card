@@ -105,7 +105,17 @@ function sharpRadarLayer(layer) {
     }
     if (prune && !this._noPrune) this._pruneTiles();
   };
+  layer.on("load", () => requestAnimationFrame(() => requestAnimationFrame(() => dropStaleTiles(layer))));
   return layer;
+}
+
+function dropStaleTiles(layer) {
+  if (!layer?._map || layer._noPrune || layer._map._animatingZoom) return;
+  const tiles = Object.values(layer._tiles);
+  if (!tiles.some((t) => t.current) || tiles.some((t) => t.current && !t.loaded)) return;
+  for (const k of Object.keys(layer._tiles)) if (!layer._tiles[k].current) layer._removeTile(k);
+  const live = new Set(Object.values(layer._tiles).map((t) => t.el));
+  for (const z in layer._levels) for (const el of [...layer._levels[z].el.children]) if (!live.has(el)) el.remove();
 }
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -146,36 +156,59 @@ async function fetchRetry(url, kind, { signal, tries = 3, timeout = 8000, delay 
 class TileQueue {
   constructor(limit, budget = 0, windowMs = 0) {
     this.limit = limit; this.budget = budget; this.windowMs = windowMs;
-    this.active = 0; this.waiting = []; this.stamps = []; this.timer = null; this.pauseUntil = 0;
+    this.active = 0; this.waiting = []; this.running = new Set(); this.stamps = []; this.timer = null; this.pauseUntil = 0;
+    this.gate = null; this.only = null; this.queued = false;
   }
-  add(job) { this.waiting.push(job); this.pump(); }
+  add(job) {
+    this.waiting.push(job);
+    if (this.queued) return;
+    this.queued = true;
+    queueMicrotask(() => { this.queued = false; this.pump(); });
+  }
   drop(job) { const i = this.waiting.indexOf(job); if (i >= 0) this.waiting.splice(i, 1); }
-  release() { this.active = Math.max(0, this.active - 1); this.pump(); }
+  release(job) { if (job) this.running.delete(job); this.active = Math.max(0, this.active - 1); this.pump(); }
   pause(ms) { this.pauseUntil = Math.max(this.pauseUntil, Date.now() + ms); }
   later(ms) { if (this.timer) return; this.timer = setTimeout(() => { this.timer = null; this.pump(); }, Math.max(20, ms)); }
+  preempt(keep) {
+    this.frozen = true;
+    for (const job of [...this.running]) if (!keep(job)) job.yield();
+    this.frozen = false;
+    this.pump();
+  }
   pump() {
+    if (this.frozen) return;
     while (this.active < this.limit && this.waiting.length) {
       const now = Date.now();
       if (now < this.pauseUntil) { this.later(this.pauseUntil - now); return; }
+      if (this.gate?.()) { this.later(100); return; }
+      let only = this.only?.();
+      if (only && !this.strict?.() && !this.waiting.some((job) => job.layer === only)) only = null;
+      let best = -1, rank = Infinity;
+      for (let i = 0; i < this.waiting.length && rank > 0; i++) {
+        const job = this.waiting[i];
+        if (only && job.layer !== only) continue;
+        const r = job.rank();
+        if (r < rank) { best = i; rank = r; }
+      }
+      if (best < 0) { this.later(150); return; }
       if (this.budget) {
         while (this.stamps.length && now - this.stamps[0] > this.windowMs) this.stamps.shift();
         if (this.stamps.length >= this.budget) { this.later(this.windowMs - (now - this.stamps[0])); return; }
         this.stamps.push(now);
       }
-      let best = 0, rank = this.waiting[0].rank();
-      for (let i = 1; i < this.waiting.length && rank > 0; i++) { const r = this.waiting[i].rank(); if (r < rank) { best = i; rank = r; } }
       const job = this.waiting.splice(best, 1)[0];
       this.active++;
+      this.running.add(job);
       job.run();
     }
   }
 }
 
-function reliableTiles(layer, { queue = null, timeout = 12000, retries = [400, 1200, 3000, 8000, 20000], onFail = null } = {}) {
+function reliableTiles(layer, { queue = null, timeout = 12000, retries = [400, 1200, 3000, 8000, 20000], onFail = null, priority = "low" } = {}) {
   const jobs = new Set();
   const free = (job) => {
     clearTimeout(job.timer); job.timer = null;
-    if (job.held) { job.held = false; queue.release(); }
+    if (job.held) { job.held = false; queue.release(job); }
   };
   const cancel = (tile) => {
     const job = tile?._job;
@@ -192,7 +225,8 @@ function reliableTiles(layer, { queue = null, timeout = 12000, retries = [400, 1
     if (this.options.crossOrigin || this.options.crossOrigin === "") tile.crossOrigin = this.options.crossOrigin === true ? "" : this.options.crossOrigin;
     if (typeof this.options.referrerPolicy === "string") tile.referrerPolicy = this.options.referrerPolicy;
     tile.alt = "";
-    const job = { tile, url: this.getTileUrl(coords), tries: 0, held: false, dead: false, timer: null, rank: () => layer._rank?.() ?? 0 };
+    tile.fetchPriority = priority;
+    const job = { tile, layer, url: this.getTileUrl(coords), tries: 0, held: false, dead: false, timer: null, rank: () => layer._rank?.() ?? 0 };
     tile._job = job;
     tile._state = "wait";
     jobs.add(job);
@@ -222,8 +256,16 @@ function reliableTiles(layer, { queue = null, timeout = 12000, retries = [400, 1
       done(null, tile);
     };
     tile.onerror = (e) => { if (tile.getAttribute("src")) fail(e); };
+    job.yield = () => {
+      if (job.dead || tile._state !== "load") return;
+      tile._state = "wait";
+      tile.removeAttribute("src");
+      clearTimeout(job.timer); job.timer = null;
+      if (queue) queue.waiting.push(job);
+      free(job);
+    };
     job.run = () => {
-      if (job.dead) { if (queue) queue.release(); return; }
+      if (job.dead) { if (queue) queue.release(job); return; }
       job.held = !!queue;
       tile._state = "load";
       job.timer = setTimeout(() => {
@@ -236,6 +278,19 @@ function reliableTiles(layer, { queue = null, timeout = 12000, retries = [400, 1
     };
     queueMicrotask(() => enqueue(job));
     return tile;
+  };
+  const abort = layer._abortLoading;
+  layer._abortLoading = function () {
+    for (const k of Object.keys(this._tiles)) {
+      const t = this._tiles[k];
+      if (t.coords.z === this._tileZoom || t.loaded) continue;
+      cancel(t.el);
+      t.el.src = L.Util.emptyImageUrl;
+      t.el.remove();
+      delete this._tiles[k];
+      this.fire("tileabort", { tile: t.el, coords: t.coords });
+    }
+    abort.call(this);
   };
   layer.on("tileunload", (e) => cancel(e.tile));
   layer.on("tileabort", (e) => cancel(e.tile));
@@ -566,6 +621,142 @@ const ForecastLayer = L.Layer.extend({
     ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
     ctx.drawImage(img, (x0 - a.x) * sx, (y0 - a.y) * sy, (x1 - x0) * sx, (y1 - y0) * sy, x0, y0, x1 - x0, y1 - y0);
+  },
+});
+
+// Coarse radar images that cover the area a zoom-out reveals, drawn under the
+// tiles already loaded until the frame at the new zoom is complete.
+function coarseRadar(frame, map, zoom, center) {
+  const layer = frame.layer, size = map.getSize();
+  const native = Math.min(zoom, layer.options.maxNativeZoom ?? zoom);
+  const z = Math.max(1, Math.round(native) - 4);
+  const span = 512;
+  const c = map.project(center, z);
+  const half = size.multiplyBy(map.getZoomScale(z, zoom) * 8);
+  const out = [];
+  if (layer.wmsParams) {
+    const w = Math.max(span, Math.ceil(half.x * 2 / span) * span), h = Math.max(span, Math.ceil(half.y * 2 / span) * span);
+    const x0 = Math.round(c.x / (span / 2)) * (span / 2) - w / 2, y0 = Math.round(c.y / (span / 2)) * (span / 2) - h / 2;
+    const nw = map.unproject([x0, y0], z), se = map.unproject([x0 + w, y0 + h], z);
+    const crs = layer.options.crs || map.options.crs, a = crs.project(nw), b = crs.project(se);
+    const params = { ...layer.wmsParams, srs: crs.code, width: 768, height: Math.max(192, Math.round(768 * h / w)) };
+    const url = layer._url + L.Util.getParamString(params, layer._url, layer.options.uppercase) + "&bbox=" + [a.x, b.y, b.x, a.y].join(",");
+    out.push({ url, bounds: L.latLngBounds(nw, se) });
+  } else {
+    const off = layer.options.zoomOffset || 0;
+    const tz = Math.max(1 - off, z);
+    const p = map.project(center, tz), n = 2 ** (tz + off);
+    const x0 = Math.floor((p.x - span / 2) / span), x1 = Math.floor((p.x + span / 2) / span);
+    const y0 = Math.max(0, Math.floor((p.y - span / 2) / span)), y1 = Math.min(n - 1, Math.floor((p.y + span / 2) / span));
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+      const url = L.Util.template(layer._url, { x: ((x % n) + n) % n, y, z: tz + off });
+      out.push({ url, bounds: L.latLngBounds(map.unproject([x * span, y * span], tz), map.unproject([(x + 1) * span, (y + 1) * span], tz)) });
+    }
+  }
+  return out;
+}
+
+const RadarBackdrop = L.Layer.extend({
+  onAdd(map) {
+    this._canvas = L.DomUtil.create("canvas", "radar-backdrop leaflet-zoom-animated", map.getPane("tilePane"));
+    this._canvas.style.cssText = "position:absolute;z-index:400;pointer-events:none;";
+    this._reset();
+  },
+  onRemove() { this._canvas.remove(); this._canvas = null; },
+  getEvents() { return { moveend: this._reset, resize: this._reset, viewreset: this._reset, zoomanim: this._animateZoom }; },
+  _reset() {
+    const map = this._map;
+    if (map._animatingZoom) { this._animateZoom({ center: map._animateToCenter, zoom: map._animateToZoom }); return; }
+    this._frame(map.getCenter(), map.getZoom());
+    L.DomUtil.setTransform(this._canvas, this._origin, 1);
+  },
+  _frame(center, zoom) {
+    const map = this._map, size = map.getSize(), pad = size.multiplyBy(0.25).round();
+    this._center = center; this._zoom = zoom;
+    this._origin = map.project(center, zoom).subtract(map._getNewPixelOrigin(center, zoom)).subtract(size.divideBy(2)).subtract(pad).round();
+    this._size = size.add(pad.multiplyBy(2));
+    const c = this._canvas;
+    c.width = Math.max(1, Math.round(this._size.x)); c.height = Math.max(1, Math.round(this._size.y));
+    c.style.width = this._size.x + "px"; c.style.height = this._size.y + "px";
+    this.redraw();
+  },
+  _animateZoom(e) {
+    const map = this._map, c = this._canvas;
+    // Lay the canvas out for the wider of the two views so a zoom-out is covered edge to edge.
+    const wide = Math.min(map.getZoom(), e.zoom);
+    this._frame(e.center, wide);
+    const place = (center, zoom) => {
+      const scale = map.getZoomScale(zoom, this._zoom);
+      const px = map.project(this._center, this._zoom).subtract(map._getNewPixelOrigin(this._center, this._zoom));
+      const rel = this._origin.subtract(px).multiplyBy(scale);
+      return [map.project(this._center, zoom).subtract(map._getNewPixelOrigin(center, zoom)).add(rel), scale];
+    };
+    c.style.transition = "none";
+    L.DomUtil.setTransform(c, ...place(map.getCenter(), map.getZoom()));
+    void c.offsetWidth;
+    c.style.transition = "";
+    L.DomUtil.setTransform(c, ...place(e.center, e.zoom));
+  },
+  later() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => { this._raf = 0; this.redraw(); });
+  },
+  redraw() {
+    const c = this._canvas;
+    if (!c || !this._origin || !this.paint) return;
+    const ctx = c.getContext("2d");
+    ctx.clearRect(0, 0, c.width, c.height);
+    const map = this._map, origin = map._getNewPixelOrigin(this._center, this._zoom);
+    const at = (ll) => map.project(ll, this._zoom).subtract(origin).subtract(this._origin);
+    const rect = (nw, se) => { const p = at(nw), q = at(se); return [p.x, p.y, q.x - p.x, q.y - p.y]; };
+    const seen = (r) => r[0] + r[2] > 0 && r[1] + r[3] > 0 && r[0] < c.width && r[1] < c.height;
+    const put = (g, img, r) => { try { g.drawImage(img, ...r); } catch (e) { /* skip a tile that cannot be drawn */ } };
+    const { coarse, tiles } = this.paint();
+    for (const [img, nw, se] of coarse) { const r = rect(nw, se); if (seen(r)) put(ctx, img, r); }
+    const shown = tiles.map(([img, nw, se, z]) => [img, rect(nw, se), z]).filter(([, r]) => seen(r));
+    if (!shown.length) return;
+    if (!coarse.length) { for (const [img, r] of shown) { ctx.clearRect(...r); put(ctx, img, r); } return; }
+    const top = (this._top ||= document.createElement("canvas"));
+    if (top.width !== c.width || top.height !== c.height) { top.width = c.width; top.height = c.height; }
+    const g = top.getContext("2d");
+    g.globalCompositeOperation = "source-over";
+    g.clearRect(0, 0, top.width, top.height);
+    for (const [img, r] of shown) { g.clearRect(...r); put(g, img, r); }
+    // Fade the outer edges of the loaded tiles so they blend into the coarse image.
+    const has = (x, y, z) => shown.some(([, r, zz]) => zz === z && x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]);
+    const fades = [];
+    for (const [, r, z] of shown) {
+      const [x, y, w, h] = r, e = Math.min(80, w / 3, h / 3), mx = x + w / 2, my = y + h / 2;
+      if (!has(x - 2, my, z)) fades.push([x, y, e, h, x, 0, x + e, 0]);
+      if (!has(x + w + 2, my, z)) fades.push([x + w - e, y, e, h, x + w, 0, x + w - e, 0]);
+      if (!has(mx, y - 2, z)) fades.push([x, y, w, e, 0, y, 0, y + e]);
+      if (!has(mx, y + h + 2, z)) fades.push([x, y + h - e, w, e, 0, y + h, 0, y + h - e]);
+    }
+    const fade = (t, from, to) => {
+      for (const [x, y, w, h, x0, y0, x1, y1] of fades) {
+        const gr = t.createLinearGradient(x0, y0, x1, y1);
+        gr.addColorStop(0, "rgba(0,0,0," + from + ")"); gr.addColorStop(1, "rgba(0,0,0," + to + ")");
+        t.fillStyle = gr; t.fillRect(x, y, w, h);
+      }
+    };
+    g.globalCompositeOperation = "destination-out";
+    fade(g, 1, 0);
+    for (const [, r] of shown) ctx.clearRect(...r);
+    // Put the coarse image back under the faded edges.
+    const edge = (this._edge ||= document.createElement("canvas"));
+    if (edge.width !== c.width || edge.height !== c.height) { edge.width = c.width; edge.height = c.height; }
+    const eg = edge.getContext("2d");
+    eg.globalCompositeOperation = "source-over";
+    eg.clearRect(0, 0, edge.width, edge.height);
+    eg.save(); eg.beginPath();
+    for (const [x, y, w, h] of fades) eg.rect(x, y, w, h);
+    eg.clip();
+    for (const [img, nw, se] of coarse) { const r = rect(nw, se); if (seen(r)) put(eg, img, r); }
+    eg.globalCompositeOperation = "destination-out";
+    fade(eg, 0, 1);
+    eg.restore();
+    ctx.drawImage(edge, 0, 0);
+    ctx.drawImage(top, 0, 0);
   },
 });
 
@@ -1045,7 +1236,7 @@ class MapOverlayCard extends HTMLElement {
     // Hard zooms wipe tiles on viewprereset, before zoomstart, so the hold has to be taken here.
     map.on("viewprereset", () => this._freezeRadar());
     map.on("zoomstart", () => this._freezeRadar());
-    map.on("zoomanim", () => this._thawRadar());
+    map.on("zoomanim", () => { this._thawRadar(); this._syncBackdrop(); });
     map.on("zoomend", () => this._thawWhenReady());
     map.on("moveend", () => this._syncRadar());
     // Earthquakes: separate layer, never part of people grouping.
@@ -1054,7 +1245,17 @@ class MapOverlayCard extends HTMLElement {
     if (c.show_people) this._peopleLayer.addTo(map);
     map.attributionControl.setPrefix('<a href="https://leafletjs.com">Leaflet</a>');
     const baseOpts = { maxZoom: c.base_max_zoom, className: "base-tiles", referrerPolicy: "strict-origin-when-cross-origin", updateWhenIdle: false, updateWhenZooming: true };
-    this._base = reliableTiles(L.tileLayer(c.base_url, { ...baseOpts, keepBuffer: 4, zIndex: 1, attribution: c.base_attribution })).addTo(map);
+    this._baseQueue = new TileQueue(24);
+    this._baseQueue.gate = () => !!this._zoomSettle;
+    this._base = reliableTiles(L.tileLayer(c.base_url, { ...baseOpts, keepBuffer: 4, zIndex: 1, attribution: c.base_attribution }), { queue: this._baseQueue, priority: "high" }).addTo(map);
+    const base = this._base;
+    const retain = base._retainChildren;
+    base._retainChildren = function (x, y, z, maxZoom) { return retain.call(this, x, y, z, z === this._tileZoom ? z + 4 : maxZoom); };
+    base.on("loading", () => { this._baseSince = Date.now(); });
+    base.on("load", () => { this._baseSince = 0; this._wakeOverlays(); });
+    map.on("zoomstart", () => this._zoomBegan());
+    map.on("zoomend", () => this._zoomEnded());
+    map.on("moveend", () => { for (const f of this._frames) dropStaleTiles(f.layer); if (this._radarSeen) this._radarMoved = true; this._syncBackdrop(); });
     this._onOnline = () => {
       for (const l of [this._base, this._flow, this._inc]) if (l?._map && tileStats(l).bad) l.redraw();
       this._radarDown?.clear();
@@ -1080,7 +1281,8 @@ class MapOverlayCard extends HTMLElement {
       const ttAttr = '&copy; <a href="https://www.tomtom.com">TomTom</a> traffic';
       this._flowUrl = `https://api.tomtom.com/traffic/map/4/tile/flow/${fs}/{z}/{x}/{y}.png?key=${k}&tileSize=256`;
       this._incUrl = `https://api.tomtom.com/traffic/map/4/tile/incidents/${is}/{z}/{x}/{y}.png?key=${k}&t=-1`;
-      const ttQueue = new TileQueue(12);
+      const ttQueue = (this._ttQueue = new TileQueue(12));
+      ttQueue.gate = () => this._baseBusy();
       const ttOpts = { queue: ttQueue, retries: [800, 2500, 8000, 30000] };
       this._flow = reliableTiles(L.tileLayer(this._flowUrl, { maxZoom: 22, zIndex: 300, attribution: ttAttr, updateWhenIdle: false }), ttOpts);
       this._inc = reliableTiles(L.tileLayer(this._incUrl, { maxZoom: 22, zIndex: 310, attribution: ttAttr, updateWhenIdle: false }), ttOpts);
@@ -1148,6 +1350,10 @@ class MapOverlayCard extends HTMLElement {
     clearTimeout(this._handoffTimer); this._handoffTimer = null;
     clearTimeout(this._fRetry); this._fRetry = null; this._fView = null; this._fBad = null; this._fFails = 0; this._zoomBusy = false; this._zoomGoal = null;
     clearTimeout(this._holdTimer); this._sizer = null; clearTimeout(this._prefetchTimer);
+    clearTimeout(this._settleTimer); this._zoomSettle = false; this._lastZoom = 0; this._baseSince = 0;
+    this._stopPrefetch();
+    for (const f of this._frames || []) for (const w of f.coarseNext?.parts || []) { w.img.onload = w.img.onerror = null; w.img.removeAttribute("src"); }
+    this._backdrop = null; this._backdropOn = false; this._radarMoved = this._radarSeen = false; this._stall = 0;
     clearTimeout(this._radarTick); clearTimeout(this._radarRetry); clearTimeout(this._quakeRetry);
     this._radarTick = this._radarRetry = this._quakeRetry = null; this._radarRetryN = 0; this._quakeFails = 0;
     this._quakeAbort?.abort(); this._quakeAbort = null; this._quakeUpdated = null;
@@ -1170,7 +1376,7 @@ class MapOverlayCard extends HTMLElement {
     this._thawRadar();
     if (this._radarIncoming) { const leftover = this._radarIncoming; this._radarIncoming = null; this._discardRadar(leftover); }
     if (this._map) { this._map.remove(); this._map = null; }
-    this._radarDown = null; this._radarQueues = null; this._radarFocus = null; this._base = null; this._prefetched = null; this._nexradHost = null;
+    this._radarDown = null; this._radarQueues = null; this._radarFocus = null; this._base = null; this._baseQueue = null; this._ttQueue = null; this._prefetched = null; this._nexradHost = null;
     this._frames = []; this._radarShown = null; this._radarPending = null; this._radarCache = null; this._radarIncoming = null;
     this._home = null; this._built = false; this._pendingInit = null;
   }
@@ -1526,12 +1732,24 @@ class MapOverlayCard extends HTMLElement {
     const y0 = Math.max(0, Math.floor((p.y - size.y / 2) / 256)), y1 = Math.min(n - 1, Math.floor((p.y + size.y / 2) / 256));
     const key = [z, x0, x1, y0, y1].join(":");
     if (this._prefetched === key) return;
+    if (this._baseBusy()) { clearTimeout(this._prefetchTimer); this._prefetchTimer = setTimeout(() => { if (this._map && this._forecast && !this._forecastOn) this._prefetchBase(); }, 1000); return; }
     this._prefetched = key;
+    this._prefetchImgs = [];
     for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
       const img = new Image();
+      img.fetchPriority = "low";
+      this._prefetchImgs.push(img);
       img.referrerPolicy = "strict-origin-when-cross-origin";
       img.src = L.Util.template(this._config.base_url, L.extend({ r: L.Browser.retina ? "@2x" : "", s: base._getSubdomain({ x, y }), x: ((x % n) + n) % n, y, "-y": n - 1 - y, z }, base.options));
     }
+  }
+
+  _stopPrefetch() {
+    const imgs = this._prefetchImgs;
+    if (!imgs) return;
+    this._prefetchImgs = null;
+    if (this._forecastOn) return;
+    for (const img of imgs) if (!img.complete) { img.removeAttribute("src"); this._prefetched = null; }
   }
 
   _userMoved() { if (this._fView) this._fView.moved = true; }
@@ -1593,8 +1811,9 @@ class MapOverlayCard extends HTMLElement {
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     let drew = false;
-    for (const img of root.querySelectorAll("img.leaflet-tile")) {
-      if (!img.complete || !img.naturalWidth) continue;
+    const parts = this._backdropOn && this._backdrop?._canvas ? [this._backdrop._canvas] : root.querySelectorAll("img.leaflet-tile");
+    for (const img of parts) {
+      if (img.tagName === "IMG" && (!img.complete || !img.naturalWidth)) continue;
       const r = img.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
       let op = 1, n = img;
@@ -1624,6 +1843,7 @@ class MapOverlayCard extends HTMLElement {
 
   _thawWhenReady() {
     if (!this._holdCanvas || !this._map) return;
+    if (this._resolvedSource() === this._radarShown) { if (this._radarSeen) this._radarMoved = true; this._syncBackdrop(); if (this._backdropOn) { this._thawRadar(); return; } }
     if (this._resolvedSource() !== this._radarShown) return; // the source switch removes it when the new frame is up
     const layer = this._frames?.[this._idx]?.layer;
     const gone = () => { if (this._holdCanvas && this._resolvedSource() === this._radarShown) this._thawRadar(); };
@@ -1746,7 +1966,13 @@ class MapOverlayCard extends HTMLElement {
       });
     }
     this._radarQueues = this._radarQueues || {};
-    const queue = (this._radarQueues[source] ||= source === "rainviewer" ? new TileQueue(8, 240, 30000) : new TileQueue(source === "nexrad" ? 6 : 8));
+    let queue = this._radarQueues[source];
+    if (!queue) {
+      queue = this._radarQueues[source] = source === "rainviewer" ? new TileQueue(8, 240, 30000) : new TileQueue(source === "nexrad" ? 6 : 8);
+      queue.gate = () => !!this._zoomSettle || (!this._radarOn && !this._radarFocus) || (this._baseBusy() && (!this._baseMostlyIn() || !this._radarLead(source)));
+      queue.only = () => this._radarLead(source);
+      queue.strict = () => this._baseBusy();
+    }
     layer._rank = () => {
       if (this._radarFocus === layer) return 0;
       const i = this._frames.findIndex((x) => x.layer === layer);
@@ -1755,6 +1981,8 @@ class MapOverlayCard extends HTMLElement {
     };
     reliableTiles(layer, { queue, timeout: 8000, retries: [500, 1500, 4000] });
     layer.on("load", () => this._radarProgress());
+    layer.on("loading", () => { if (this._frames[this._idx]?.layer === layer) queueMicrotask(() => this._syncBackdrop()); });
+    layer.on("tileload", () => { if (this._backdropOn && this._frames[this._idx]?.layer === layer) this._backdrop?.later(); });
     return sharpRadarLayer(layer);
   }
 
@@ -1784,11 +2012,165 @@ class MapOverlayCard extends HTMLElement {
     for (const f of this._frames) if (this._map.hasLayer(f.layer)) this._map.removeLayer(f.layer);
   }
 
+  _baseBusy() {
+    if (this._zoomSettle) return true;
+    const b = this._base;
+    if (!b?._map || !b._loading) return false;
+    if (!this._baseSince) this._baseSince = Date.now();
+    return Date.now() - this._baseSince < 2500;
+  }
+
+  _baseMostlyIn() {
+    if (this._baseQueue?.waiting.length) return false;
+    const s = tileStats(this._base);
+    return s.n > 0 && s.ok >= s.n / 2;
+  }
+
+  _wakeOverlays() {
+    this._baseQueue?.pump();
+    this._ttQueue?.pump();
+    for (const q of Object.values(this._radarQueues || {})) q.pump();
+  }
+
+  _radarLead(source) {
+    const lead = this._radarFocus || (this._radarShown === source ? this._frames[this._idx]?.layer : null);
+    if (!lead?._map) return null;
+    const s = tileStats(lead);
+    return s.n && !s.ready && !s.failed ? lead : null;
+  }
+
+  _zoomBegan() {
+    const now = Date.now();
+    const burst = now - (this._lastZoom || 0) < 1000 || !!this._base?._loading;
+    this._lastZoom = now;
+    clearTimeout(this._settleTimer);
+    this._zoomSettle = burst;
+    this._baseQueue.limit = 6;
+    this._settleTimer = setTimeout(() => { this._zoomSettle = false; if (this._baseQueue) this._baseQueue.limit = 24; this._wakeOverlays(); }, 1500);
+    this._baseSince = now;
+    this._stopPrefetch();
+    if (this._radarSeen) this._radarMoved = true;
+    const lead = this._radarFocus || this._frames[this._idx]?.layer;
+    for (const q of Object.values(this._radarQueues || {})) q.preempt((job) => job.layer === lead);
+    this._ttQueue?.preempt(() => false);
+  }
+
+  _zoomEnded() {
+    this._lastZoom = Date.now();
+    clearTimeout(this._settleTimer);
+    const done = () => { this._zoomSettle = false; this._baseSince = Date.now(); this._baseQueue.limit = 24; this._wakeOverlays(); };
+    if (this._zoomSettle) this._settleTimer = setTimeout(done, 250);
+    else { this._baseSince = Date.now(); this._wakeOverlays(); this._settleTimer = setTimeout(() => { if (this._baseQueue) { this._baseQueue.limit = 24; this._baseQueue.pump(); } }, 150); }
+    if (this._radarSeen) this._radarMoved = true;
+    this._syncBackdrop();
+  }
+
+  _coarseFor(frame) {
+    const map = this._map;
+    const want = coarseRadar(frame, map, map.getZoom(), map.getCenter());
+    const key = want.map((w) => w.url).join("|");
+    if (frame.coarse?.key === key || this._coarseFits(frame)) return frame.coarse;
+    if (frame.coarseNext?.key === key) return frame.coarseNext;
+    for (const w of frame.coarseNext?.parts || []) w.img.removeAttribute("src");
+    const set = { key, parts: want, done: false, left: want.length, zoom: map.getZoom() };
+    frame.coarseNext = set;
+    for (const w of want) {
+      const img = (w.img = new Image());
+      img.fetchPriority = "low";
+      const guard = setTimeout(() => { end(false); img.removeAttribute("src"); }, 10000);
+      const end = (ok) => {
+        clearTimeout(guard);
+        img.onload = img.onerror = null;
+        w.ok = ok;
+        if (--set.left > 0 || frame.coarseNext !== set) return;
+        frame.coarseNext = null;
+        set.done = true;
+        if (set.parts.some((x) => x.ok)) frame.coarse = set;
+        else frame.coarseBad = key;
+        if (this._backdropOn) this._backdrop?.redraw();
+        this._loadCoarse();
+      };
+      img.onload = () => end(true);
+      img.onerror = () => end(false);
+      img.src = w.url;
+    }
+    return set;
+  }
+
+  _coarseFits(frame) {
+    const set = frame.coarse, map = this._map;
+    if (!set || Math.abs(map.getZoom() - set.zoom) > 2) return false;
+    const all = L.latLngBounds(set.parts[0].bounds);
+    for (const w of set.parts) all.extend(w.bounds);
+    return all.contains(map.getBounds().pad(1.5));
+  }
+
+  _loadCoarse() {
+    if (this._tornDown || !this._map || !this._radarOn || this._forecastOn || !this._frames.length) return;
+    if (this._frames.some((f) => f.coarseNext)) return;
+    if (this._baseBusy() || this._radarLead(this._radarShown)) return;
+    const n = this._frames.length;
+    const idle = this._frames.every((f) => { const s = tileStats(f.layer); return s.ready || s.failed; });
+    if (!idle && this._frames.some((f) => f.coarse)) return;
+    for (let k = 0; k < (idle ? n : 1); k++) {
+      const f = this._frames[(this._idx + k) % n];
+      const key = coarseRadar(f, this._map, this._map.getZoom(), this._map.getCenter()).map((w) => w.url).join("|");
+      if (f.coarse?.key === key || f.coarseBad === key || this._coarseFits(f)) continue;
+      this._coarseFor(f);
+      return;
+    }
+  }
+
+  _syncBackdrop() {
+    const map = this._map;
+    if (!map || this._tornDown) return;
+    const f = this._frames[this._idx];
+    const layer = f?.layer;
+    const s = tileStats(layer);
+    const show = !!(this._radarMoved && this._radarOn && !this._forecastOn && layer?._map && s.n && !s.ready && !s.failed);
+    if (!show) {
+      if (this._backdropOn) {
+        this._backdropOn = false;
+        map.removeLayer(this._backdrop);
+      }
+      for (const x of this._frames) { const el = x.layer.getContainer?.(); if (el) el.style.visibility = ""; }
+      if (s.ready) { this._radarSeen = true; this._loadCoarse(); }
+      return;
+    }
+    if (!this._backdrop) {
+      this._backdrop = new RadarBackdrop();
+      this._backdrop.paint = () => {
+        const cur = this._frames[this._idx];
+        if (!cur) return { coarse: [], tiles: [] };
+        let set = cur.coarse;
+        if (!set) {
+          const near = this._frames.filter((x) => x.coarse).sort((a, b) => Math.abs(a.time - cur.time) - Math.abs(b.time - cur.time))[0];
+          set = near?.coarse;
+        }
+        const coarse = (set?.parts || []).filter((w) => w.ok).map((w) => [w.img, w.bounds.getNorthWest(), w.bounds.getSouthEast()]);
+        const l = cur.layer;
+        const tiles = !l._map ? [] : Object.values(l._tiles).filter((t) => t.el._state === "ok").sort((a, b) => a.coords.z - b.coords.z).map((t) => [t.el, ...l._tileCoordsToNwSe(t.coords), t.coords.z]);
+        return { coarse, tiles };
+      };
+    }
+    const fresh = !this._backdropOn;
+    if (fresh) {
+      this._backdropOn = true; this._backdrop.addTo(map);
+      if (!this._frames.some((x) => x.coarse || x.coarseNext)) this._coarseFor(f);
+    }
+    const c = this._backdrop._canvas;
+    c.style.opacity = String(this._opacity);
+    c.classList.toggle("radar-smooth", layer.options.className === "radar-smooth");
+    for (const x of this._frames) { const el = x.layer.getContainer?.(); if (el) el.style.visibility = x === f ? "hidden" : ""; }
+    if (fresh) this._backdrop.redraw(); else this._backdrop.later();
+  }
+
   _pumpRadar() {
     if (this._tornDown || !this._map || !this._frames.length || this._forecastOn) return;
     const cur = this._frames[this._idx];
     this._attachFrame(cur);
     if (!this._radarOn) return;
+    for (const q of Object.values(this._radarQueues || {})) q.pump();
     let busy = this._frames.filter((f) => this._map.hasLayer(f.layer) && f.layer._loading).length;
     for (let k = 1; k < this._frames.length && busy < 3; k++) {
       const f = this._frames[(this._idx + k) % this._frames.length];
@@ -1805,6 +2187,7 @@ class MapOverlayCard extends HTMLElement {
       if (this._tornDown || !this._map) return;
       this._checkRadar();
       this._pumpRadar();
+      this._syncBackdrop();
     }, 0);
   }
 
@@ -1902,7 +2285,7 @@ class MapOverlayCard extends HTMLElement {
       this._idx = !switching && !this._playing ? next.length - 1 : showAt;
       if (!this._forecastOn) this._attachFrame(next[this._idx]);
       this._show(this._idx);
-      for (const f of drop) { clearTimeout(f.reviving); this._map.removeLayer(f.layer); }
+      for (const f of drop) { clearTimeout(f.reviving); this._map.removeLayer(f.layer); for (const w of f.coarseNext?.parts || []) { w.img.onload = w.img.onerror = null; w.img.removeAttribute("src"); } f.coarseNext = null; }
       this._pumpRadar();
       requestAnimationFrame(() => { if (gen === this._radarGen) this._thawRadar(); });
     };
@@ -1954,6 +2337,7 @@ class MapOverlayCard extends HTMLElement {
 
   _show(i) {
     if (this._forecastOn) {
+      this._syncBackdrop();
       if (this._frames.length) this._idx = Math.min(i, this._frames.length - 1);
       this._frames.forEach((f) => f.layer.setOpacity(0));
       this._showForecast(this._fIdx);
@@ -1967,6 +2351,7 @@ class MapOverlayCard extends HTMLElement {
     this._idx = i;
     this._attachFrame(this._frames[i]);
     this._frames.forEach((f, j) => f.layer.setOpacity(this._radarOn && j === i ? this._opacity : 0));
+    this._syncBackdrop();
     const f = this._frames[i];
     if (this._timeEl && this._radarOn && !this._fFlash) {
       const who = this._config.radar_source === "auto" && this._radarShown ? " · " + RADAR_NAMES[this._radarShown] : "";
@@ -1986,7 +2371,12 @@ class MapOverlayCard extends HTMLElement {
         if (!this._frames.length || !this._radarOn) return;
         const last = this._frames.length - 1;
         const cur = tileStats(this._frames[this._idx].layer);
-        if (!cur.ready && !cur.failed) { this._pumpRadar(); return; }
+        if (!cur.ready && !cur.failed) {
+          const alt = this._nextReady(this._idx);
+          if (alt >= 0 && alt !== this._idx) { this._hold = false; this._show(alt); }
+          this._pumpRadar();
+          return;
+        }
         if (this._idx === last && !this._hold) { this._hold = true; return; }
         let to = -1;
         for (let k = 1; k < this._frames.length; k++) {
@@ -1995,7 +2385,14 @@ class MapOverlayCard extends HTMLElement {
           if (s.ready) { to = i; break; }
           if (!s.failed) break;
         }
-        if (to < 0) { this._pumpRadar(); return; }
+        if (to < 0) {
+          this._pumpRadar();
+          this._stall = (this._stall || 0) + 1;
+          if (this._stall < 4) return;
+          to = this._nextReady(this._idx);
+          if (to < 0 || to === this._idx) return;
+        }
+        this._stall = 0;
         this._hold = false;
         this._show(to);
       }, this._frameMs);
