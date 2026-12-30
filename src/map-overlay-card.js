@@ -26,6 +26,7 @@ const DEFAULTS = {
   forecast_button: false,
   forecast_hours: 18,
   forecast_step_minutes: 15,
+  forecast_zoom: 8,
   frame_ms: 600,
   show_home_marker: true,
   home_entity: "zone.home",
@@ -50,7 +51,11 @@ const DEFAULTS = {
 
 const FLOW_STYLES = ["absolute", "relative", "relative0", "relative0-dark", "relative-delay", "reduced-sensitivity"];
 const INC_STYLES = ["s0", "s0-dark", "s1", "s2", "s3", "night"];
-const NEXRAD_WMS = "https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q-t.cgi";
+const NEXRAD_HOSTS = ["https://mesonet.agron.iastate.edu", "https://mesonet1.agron.iastate.edu"];
+const NEXRAD_PATH = "/cgi-bin/wms/nexrad/n0q-t.cgi";
+const RADAR_NATIVE_ZOOM = 10;
+const RADAR_COOLDOWN = 10 * 60000;
+const RADAR_STALE = 60 * 60000;
 const NOWCOAST_WMS = "https://nowcoast.noaa.gov/geoserver/observations/weather_radar/ows";
 const NOWCOAST_LAYER = "conus_base_reflectivity_mosaic";
 const NOWCOAST_CAPS = "https://nowcoast.noaa.gov/geoserver/observations/weather_radar/conus_base_reflectivity_mosaic/ows?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0";
@@ -103,6 +108,171 @@ function sharpRadarLayer(layer) {
   return layer;
 }
 
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason || new Error("Aborted")); return; }
+  const stop = () => { clearTimeout(t); reject(signal.reason || new Error("Aborted")); };
+  const t = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+  signal?.addEventListener("abort", stop, { once: true });
+});
+
+async function fetchRetry(url, kind, { signal, tries = 3, timeout = 8000, delay = 600, cache = "no-store" } = {}) {
+  let err;
+  for (let i = 0; i < tries; i++) {
+    if (i) await sleep(delay * 2 ** (i - 1), signal);
+    if (signal?.aborted) throw signal.reason || new Error("Aborted");
+    const ac = new AbortController();
+    const stop = () => ac.abort();
+    signal?.addEventListener("abort", stop);
+    const timer = setTimeout(stop, timeout);
+    let r;
+    try {
+      r = await fetch(url, { cache, signal: ac.signal });
+      if (r.ok) return await r[kind]();
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      err = ac.signal.aborted ? new Error("Request timed out") : e;
+      continue;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+    }
+    err = new Error("HTTP " + r.status);
+    err.status = r.status;
+    if (r.status < 500 && r.status !== 429 && r.status !== 408) break;
+  }
+  throw err;
+}
+
+class TileQueue {
+  constructor(limit, budget = 0, windowMs = 0) {
+    this.limit = limit; this.budget = budget; this.windowMs = windowMs;
+    this.active = 0; this.waiting = []; this.stamps = []; this.timer = null; this.pauseUntil = 0;
+  }
+  add(job) { this.waiting.push(job); this.pump(); }
+  drop(job) { const i = this.waiting.indexOf(job); if (i >= 0) this.waiting.splice(i, 1); }
+  release() { this.active = Math.max(0, this.active - 1); this.pump(); }
+  pause(ms) { this.pauseUntil = Math.max(this.pauseUntil, Date.now() + ms); }
+  later(ms) { if (this.timer) return; this.timer = setTimeout(() => { this.timer = null; this.pump(); }, Math.max(20, ms)); }
+  pump() {
+    while (this.active < this.limit && this.waiting.length) {
+      const now = Date.now();
+      if (now < this.pauseUntil) { this.later(this.pauseUntil - now); return; }
+      if (this.budget) {
+        while (this.stamps.length && now - this.stamps[0] > this.windowMs) this.stamps.shift();
+        if (this.stamps.length >= this.budget) { this.later(this.windowMs - (now - this.stamps[0])); return; }
+        this.stamps.push(now);
+      }
+      let best = 0, rank = this.waiting[0].rank();
+      for (let i = 1; i < this.waiting.length && rank > 0; i++) { const r = this.waiting[i].rank(); if (r < rank) { best = i; rank = r; } }
+      const job = this.waiting.splice(best, 1)[0];
+      this.active++;
+      job.run();
+    }
+  }
+}
+
+function reliableTiles(layer, { queue = null, timeout = 12000, retries = [400, 1200, 3000, 8000, 20000], onFail = null } = {}) {
+  const jobs = new Set();
+  const free = (job) => {
+    clearTimeout(job.timer); job.timer = null;
+    if (job.held) { job.held = false; queue.release(); }
+  };
+  const cancel = (tile) => {
+    const job = tile?._job;
+    if (!job) return;
+    job.dead = true;
+    jobs.delete(job);
+    tile.onload = tile.onerror = null;
+    queue?.drop(job);
+    free(job);
+  };
+  const enqueue = (job) => { if (job.dead) return; if (queue) queue.add(job); else job.run(); };
+  layer.createTile = function (coords, done) {
+    const tile = document.createElement("img");
+    if (this.options.crossOrigin || this.options.crossOrigin === "") tile.crossOrigin = this.options.crossOrigin === true ? "" : this.options.crossOrigin;
+    if (typeof this.options.referrerPolicy === "string") tile.referrerPolicy = this.options.referrerPolicy;
+    tile.alt = "";
+    const job = { tile, url: this.getTileUrl(coords), tries: 0, held: false, dead: false, timer: null, rank: () => layer._rank?.() ?? 0 };
+    tile._job = job;
+    tile._state = "wait";
+    jobs.add(job);
+    const fail = (e) => {
+      if (job.dead || tile._state !== "load") return;
+      tile._state = "wait";
+      free(job);
+      if (job.tries < retries.length) {
+        const wait = retries[job.tries++] * (0.8 + Math.random() * 0.4);
+        if (queue?.budget) queue.pause(Math.min(wait, 1500));
+        job.timer = setTimeout(() => { job.timer = null; enqueue(job); }, wait);
+        return;
+      }
+      tile._state = "bad";
+      tile.onload = tile.onerror = null;
+      jobs.delete(job);
+      onFail?.(layer);
+      done(e || new Error("Tile failed"), tile);
+    };
+    tile.onload = () => {
+      if (job.dead || tile.getAttribute("src") === L.Util.emptyImageUrl) return;
+      if (tile._state !== "load") return;
+      tile._state = "ok";
+      tile.onload = tile.onerror = null;
+      jobs.delete(job);
+      free(job);
+      done(null, tile);
+    };
+    tile.onerror = (e) => { if (tile.getAttribute("src")) fail(e); };
+    job.run = () => {
+      if (job.dead) { if (queue) queue.release(); return; }
+      job.held = !!queue;
+      tile._state = "load";
+      job.timer = setTimeout(() => {
+        if (tile._state !== "load") return;
+        fail(new Error("Tile timed out"));
+        if (tile._state === "wait") tile.removeAttribute("src");
+      }, timeout);
+      if (tile.getAttribute("src") === job.url) tile.removeAttribute("src");
+      tile.src = job.url;
+    };
+    queueMicrotask(() => enqueue(job));
+    return tile;
+  };
+  layer.on("tileunload", (e) => cancel(e.tile));
+  layer.on("tileabort", (e) => cancel(e.tile));
+  layer.on("remove", () => { for (const job of [...jobs]) cancel(job.tile); });
+  return layer;
+}
+
+function tileStats(layer) {
+  let n = 0, ok = 0, bad = 0;
+  if (!layer?._map || !layer._tiles) return { n, ok, bad, ready: false, failed: false };
+  for (const k in layer._tiles) {
+    const t = layer._tiles[k];
+    if (!t.current) continue;
+    n++;
+    if (t.el._state === "ok") ok++;
+    else if (t.el._state === "bad") bad++;
+  }
+  return { n, ok, bad, ready: n > 0 && ok === n, failed: n > 0 && bad > 0 && ok + bad === n };
+}
+
+function refreshTiles(layer, url) {
+  layer.setUrl(url, true);
+  if (!layer._map) return;
+  for (const k in layer._tiles) {
+    const t = layer._tiles[k];
+    if (!t.current) { layer._removeTile(k); continue; }
+    const el = t.el;
+    if (el._state !== "ok") continue;
+    const next = layer.getTileUrl(layer._wrapCoords(t.coords));
+    const img = new Image();
+    img.src = next;
+    img.decode().then(() => {
+      if (layer._map && el.isConnected && el._state === "ok") el.src = next;
+    }, () => {});
+  }
+}
+
 function fail(msg) { throw new Error(`map-overlay-card: ${msg}`); }
 function num(cfg, k, min, max) {
   const v = cfg[k];
@@ -144,6 +314,7 @@ export function validateConfig(input) {
   if (c.radar_source === "auto" && c.radar_detail_source === "nexrad" && c.radar_step_minutes % 5) fail("'radar_step_minutes' must be a multiple of 5 when automatic radar uses NEXRAD");
   bool(c, "forecast_button");
   num(c, "forecast_hours", 1, 18);
+  num(c, "forecast_zoom", 0, 19);
   if (!FORECAST_STEPS.includes(c.forecast_step_minutes)) fail("'forecast_step_minutes' must be 15, 30 or 60");
   num(c, "radar_opacity", 0, 1); num(c, "frame_ms", 100, 5000);
   for (const k of ["show_quakes", "full_height", "show_people", "show_zones", "radar_smoothing", "dark", "show_flow", "show_incidents", "show_radar", "show_home_marker", "autoplay"]) bool(c, k);
@@ -242,7 +413,7 @@ const LABELS = {
   show_quakes: "Earthquakes", quake_min_magnitude: "Min magnitude", quake_radius: "Radius", quake_units: "Units", quake_refresh_minutes: "Quake refresh (min)",
   dark: "Dark map", radar_smoothing: "Smooth NEXRAD", autoplay: "Autoplay radar", show_home_marker: "Home marker",
   radar_detail_source: "Zoomed-in radar",
-  forecast_button: "Forecast button", forecast_hours: "Forecast ahead (h)", forecast_step_minutes: "Forecast step",
+  forecast_button: "Forecast button", forecast_hours: "Forecast ahead (h)", forecast_step_minutes: "Forecast step", forecast_zoom: "Forecast zoom",
 };
 const RADAR_NAMES = { nowcoast: "nowCOAST", nexrad: "NEXRAD", rainviewer: "RainViewer" };
 const TIME_FORMAT = { weekday: "short", hour: "numeric", minute: "2-digit" };
@@ -276,46 +447,28 @@ const HELPERS = {
   forecast_button: "Simulated radar for the continental US",
   forecast_hours: "From now, up to 18 h",
   forecast_step_minutes: "Time between forecast frames",
+  forecast_zoom: "Zoom out to this level while on. 0 = off",
 };
 const FORECAST_DATA = "https://forecasteagle.com/data/rrfs/";
 const FORECAST_ATTR = 'Forecast: NOAA RRFS via <a href="https://forecasteagle.com/rrfs/conus/refc">Forecast Eagle</a>';
 const FORECAST_NAME = "RRFS forecast";
+const FORECAST_SHORT = "forecast";
 const FORECAST_STEPS = [15, 30, 60];
 const FORECAST_TIMEOUT = 15000;
 const FORECAST_REFRESH = 10 * 60000;
 const FORECAST_AHEAD = 4;
 const FORECAST_TITLE = "Forecast radar (model prediction)";
-const leadText = (min) => "+" + Math.floor(min / 60) + ":" + String(min % 60).padStart(2, "0");
-const forecastLabel = (lead, time) => leadText(lead) + " · " + time + " · " + FORECAST_NAME;
+const leadText = (min) => {
+  if (min <= 0) return "now";
+  const h = Math.floor(min / 60), m = min % 60;
+  return "in " + [h ? h + "h" : "", m ? m + "m" : ""].filter(Boolean).join(" ");
+};
+const forecastLabel = (lead, time, name = FORECAST_NAME) => leadText(lead) + " · " + time + " · " + name;
 const forecastPath = (p) => typeof p === "string" && /^[\w./-]+$/.test(p) && !p.includes("..") && !p.startsWith("/");
 
 async function forecastFetch(url, kind, outer) {
-  const ac = new AbortController();
-  const stop = () => ac.abort();
-  outer?.addEventListener("abort", stop);
-  const timer = setTimeout(stop, FORECAST_TIMEOUT);
-  let err;
-  try {
-    for (let i = 0; i < 3; i++) {
-      if (i) await new Promise((r) => setTimeout(r, 400 * i));
-      if (ac.signal.aborted) throw err || new Error("Forecast timed out");
-      let r;
-      try {
-        r = await fetch(url, { cache: kind === "json" ? "no-cache" : "default", signal: ac.signal });
-        if (r.ok) return await r[kind]();
-      } catch (e) {
-        if (ac.signal.aborted) throw e;
-        err = e;
-        continue;
-      }
-      err = new Error("Forecast HTTP " + r.status);
-      if (r.status < 500 && r.status !== 429) break;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    outer?.removeEventListener("abort", stop);
-  }
+  try { return await fetchRetry(url, kind, { signal: outer, tries: 3, timeout: FORECAST_TIMEOUT, delay: 500, cache: kind === "json" ? "no-cache" : "default" }); }
+  catch (e) { if (e.status) throw new Error("Forecast HTTP " + e.status); throw e; }
 }
 
 function forecastFrames(cat, cfg, now) {
@@ -349,7 +502,7 @@ class ForecastStore {
     let e = this.bitmaps.get(url);
     if (!e) {
       e = { img: null };
-      e.ready = this.blob(url).then((b) => createImageBitmap(b)).then((img) => {
+      e.ready = this.blob(url).then((b) => createImageBitmap(b).catch((err) => { this.blobs.delete(url); throw err; })).then((img) => {
         if (this.bitmaps.get(url) !== e) { img.close(); return null; }
         e.img = img;
         return img;
@@ -363,6 +516,7 @@ class ForecastStore {
   keep(urls) {
     for (const [url, e] of this.bitmaps) if (!urls.includes(url)) { e.img?.close(); this.bitmaps.delete(url); }
   }
+  prune(urls) { const want = new Set(urls); for (const url of [...this.blobs.keys()]) if (!want.has(url)) this.blobs.delete(url); }
   clear() { this.ac.abort(); this.keep([]); this.blobs.clear(); }
 }
 
@@ -504,6 +658,7 @@ class MapOverlayCard extends HTMLElement {
               ...FORECAST_STEPS.map((v) => ({ value: String(v), label: v + " min" })),
             ] } } },
           ] },
+          { name: "forecast_zoom", selector: { number: { min: 0, max: 19, step: 1, mode: "box" } } },
         ] },
         { type: "expandable", name: "", title: "Overlays on at start", schema: [
           { name: "show_radar", selector: { boolean: {} } },
@@ -580,7 +735,14 @@ class MapOverlayCard extends HTMLElement {
     this._media.set(mid, "");
     this._hass?.callWS?.({ type: "media_source/resolve_media", media_content_id: mid })
       .then((r) => { this._media.set(mid, r?.url || ""); this._peopleSig = null; this._updatePeople(); })
-      .catch((e) => console.warn("map-overlay-card: could not resolve picture", mid, e));
+      .catch((e) => {
+        console.warn("map-overlay-card: could not resolve picture", mid, e);
+        this._mediaTries = this._mediaTries || new Map();
+        const n = (this._mediaTries.get(mid) || 0) + 1;
+        this._mediaTries.set(mid, n);
+        if (n > 4) return;
+        this._later(() => { this._media.delete(mid); this._peopleSig = null; this._updatePeople(); }, 2000 * 2 ** n);
+      });
     return "";
   }
 
@@ -611,17 +773,43 @@ class MapOverlayCard extends HTMLElement {
       for (const [id, s] of Object.entries(st)) {
         if (!id.startsWith("zone.")) continue;
         const a = s.attributes || {};
-        if (typeof a.latitude !== "number" || typeof a.longitude !== "number" || this._zones.has(id)) continue;
+        if (typeof a.latitude !== "number" || typeof a.longitude !== "number") continue;
+        const had = this._zones.get(id);
+        if (had) {
+          const p = had.getLatLng();
+          if (p.lat !== a.latitude || p.lng !== a.longitude) had.setLatLng([a.latitude, a.longitude]);
+          if (had.getRadius() !== (a.radius || 100)) had.setRadius(a.radius || 100);
+          continue;
+        }
         const z = L.circle([a.latitude, a.longitude], { radius: a.radius || 100, color: id === "zone.home" ? "#03a9f4" : "#ff9800", weight: 1,
           dashArray: a.passive ? "4 4" : null, fillOpacity: 0.1, interactive: false }).bindTooltip(esc(a.friendly_name || id));
         z.addTo(this._peopleLayer); this._zones.set(id, z);
       }
+      for (const [id, z] of this._zones) if (!st[id]) { this._peopleLayer.removeLayer(z); this._zones.delete(id); }
     }
+  }
+
+  _later(fn, ms) {
+    this._laters = this._laters || new Set();
+    const t = setTimeout(() => { this._laters.delete(t); if (this._map && !this._tornDown) fn(); }, ms);
+    this._laters.add(t);
+    return t;
+  }
+
+  _retryPic(url, n) {
+    if (n >= 4) return;
+    _picTries.set(url, n + 1);
+    this._later(() => {
+      const probe = new Image();
+      probe.onload = () => { _picTries.delete(url); if (this._map) this._renderPeople(); };
+      probe.onerror = () => this._retryPic(url, n + 1);
+      probe.src = url;
+    }, 3000 * 2 ** n);
   }
 
   _pill(d) {
     // <img> over the initials; if the picture fails to load, it removes itself and the initials show.
-    const av = `<span class="av">${esc(initials(d.name))}${d.pic ? `<img src="${esc(d.pic)}" alt="" draggable="false" width="40" height="40" decoding="async" onload="window.__mocSharpen && window.__mocSharpen(this)" onerror="console.warn('map-overlay-card: picture failed to load', this.src); this.remove()">` : ""}</span>`;
+    const av = `<span class="av">${esc(initials(d.name))}${d.pic ? `<img src="${esc(d.pic)}" alt="" draggable="false" width="40" height="40" decoding="async" onload="window.__mocSharpen && window.__mocSharpen(this)" onerror="window.__mocPicFailed ? window.__mocPicFailed(this) : this.remove()">` : ""}</span>`;
     return `<span class="pill" data-id="${esc(d.id)}" title="${esc(d.name)}">${av}<span class="nm">${esc(d.name)}</span></span>`;
   }
 
@@ -651,6 +839,8 @@ class MapOverlayCard extends HTMLElement {
       const m = L.marker([lat, lon], { icon, zIndexOffset: 1000 });
       m.on("click", (e) => { const t = e.originalEvent?.target?.closest?.("[data-id]"); fire(t ? t.dataset.id : items[0].id); });
       m.addTo(this._peopleLayer); this._markers.push(m);
+      const own = () => { const el = m.getElement(); if (el) el._mocOwner = this; };
+      m.on("add", own); own();
       for (const d of items) this._people.set(d.id, { marker: m, group: items.length > 1 });
     }
   }
@@ -664,10 +854,23 @@ class MapOverlayCard extends HTMLElement {
   async _refreshQuakes() {
     const c = this._config;
     if (!this._map || !this._quakeLayer) return;
+    const layer = this._quakeLayer;
+    this._quakeAbort?.abort();
+    clearTimeout(this._quakeRetry); this._quakeRetry = null;
+    const ac = (this._quakeAbort = new AbortController());
     let data;
-    try { const r = await fetch(this._quakeFeed(), { cache: "no-store" }); if (!r.ok) throw new Error(`HTTP ${r.status}`); data = await r.json(); }
-    catch (e) { console.warn("map-overlay-card: earthquake feed failed", e); return; }
-    if (!this._quakeLayer) return;
+    try {
+      data = await fetchRetry(this._quakeFeed(), "json", { signal: ac.signal, timeout: 10000, delay: 1000 });
+      if (!Array.isArray(data?.features)) throw new Error("Unexpected earthquake feed");
+    } catch (e) {
+      if (ac.signal.aborted || this._quakeLayer !== layer) return;
+      console.warn("map-overlay-card: earthquake feed failed", e);
+      this._quakeFails = (this._quakeFails || 0) + 1;
+      this._quakeRetry = setTimeout(() => this._refreshQuakes(), Math.min(c.quake_refresh_minutes * 60000, 10000 * 2 ** Math.min(4, this._quakeFails - 1)));
+      return;
+    }
+    if (this._quakeLayer !== layer || this._quakeAbort !== ac) return;
+    this._quakeFails = 0;
     const now = Date.now(), home = this._home_ll();
     const metric = c.quake_units === "metric";
     const radKm = c.quake_radius != null ? (metric ? c.quake_radius : c.quake_radius * 1.609344) : c.quake_radius_km;
@@ -769,6 +972,7 @@ class MapOverlayCard extends HTMLElement {
     this._fitRo = new ResizeObserver(() => {
       const barH = this._bar.offsetHeight + "px";
       if (wrap.style.getPropertyValue("--moc-bar-h") !== barH) wrap.style.setProperty("--moc-bar-h", barH);
+      this._fitTime();
       this._placeForecastCtl();
       cancelAnimationFrame(this._fitFrame);
       this._fitFrame = requestAnimationFrame(() => this._fitPanel());
@@ -849,11 +1053,23 @@ class MapOverlayCard extends HTMLElement {
     if (c.show_quakes) this._quakeLayer.addTo(map);
     if (c.show_people) this._peopleLayer.addTo(map);
     map.attributionControl.setPrefix('<a href="https://leafletjs.com">Leaflet</a>');
-    L.tileLayer(c.base_url, {
-      maxZoom: c.base_max_zoom, className: "base-tiles",
-      referrerPolicy: "strict-origin-when-cross-origin", // OSM tile policy requires a Referer
-      attribution: c.base_attribution,
-    }).addTo(map);
+    const baseOpts = { maxZoom: c.base_max_zoom, className: "base-tiles", referrerPolicy: "strict-origin-when-cross-origin", updateWhenIdle: false, updateWhenZooming: true };
+    this._base = reliableTiles(L.tileLayer(c.base_url, { ...baseOpts, keepBuffer: 4, zIndex: 1, attribution: c.base_attribution })).addTo(map);
+    this._onOnline = () => {
+      for (const l of [this._base, this._flow, this._inc]) if (l?._map && tileStats(l).bad) l.redraw();
+      this._radarDown?.clear();
+      this._refreshFrames(true);
+      this._refreshQuakes();
+      if (c.forecast_button) this._loadForecast();
+    };
+    window.addEventListener("online", this._onOnline);
+    this._onVisible = () => {
+      if (document.visibilityState !== "visible" || !this._map) return;
+      const last = this._frames[this._frames.length - 1];
+      if (!last || Date.now() - (this._radarCache?.get(this._radarShown)?.at || 0) > c.radar_refresh_minutes * 60000) this._refreshFrames(true);
+      if (!this._quakeUpdated || Date.now() - +this._quakeUpdated > c.quake_refresh_minutes * 60000) this._refreshQuakes();
+    };
+    document.addEventListener("visibilitychange", this._onVisible);
 
     // Traffic
     this._flow = this._inc = null;
@@ -864,12 +1080,17 @@ class MapOverlayCard extends HTMLElement {
       const ttAttr = '&copy; <a href="https://www.tomtom.com">TomTom</a> traffic';
       this._flowUrl = `https://api.tomtom.com/traffic/map/4/tile/flow/${fs}/{z}/{x}/{y}.png?key=${k}&tileSize=256`;
       this._incUrl = `https://api.tomtom.com/traffic/map/4/tile/incidents/${is}/{z}/{x}/{y}.png?key=${k}&t=-1`;
-      this._flow = L.tileLayer(this._flowUrl, { maxZoom: 22, zIndex: 300, attribution: ttAttr });
-      this._inc = L.tileLayer(this._incUrl, { maxZoom: 22, zIndex: 310, attribution: ttAttr });
+      const ttQueue = new TileQueue(12);
+      const ttOpts = { queue: ttQueue, retries: [800, 2500, 8000, 30000] };
+      this._flow = reliableTiles(L.tileLayer(this._flowUrl, { maxZoom: 22, zIndex: 300, attribution: ttAttr, updateWhenIdle: false }), ttOpts);
+      this._inc = reliableTiles(L.tileLayer(this._incUrl, { maxZoom: 22, zIndex: 310, attribution: ttAttr, updateWhenIdle: false }), ttOpts);
       // Re-fetch traffic tiles periodically (cache-busting query parameter).
       this._trafficTimer = setInterval(() => {
         const ts = `&_ts=${Date.now()}`;
-        this._flow.setUrl(this._flowUrl + ts); this._inc.setUrl(this._incUrl + ts);
+        for (const [l, u] of [[this._flow, this._flowUrl], [this._inc, this._incUrl]]) {
+          if (l._map && tileStats(l).bad) l.setUrl(u + ts);
+          else refreshTiles(l, u + ts);
+        }
         this._trafficRefreshes = (this._trafficRefreshes || 0) + 1;
         this._lastUpdate = new Date(); if (!this._radarOn) this._show(this._idx);
       }, c.traffic_refresh_minutes * 60000);
@@ -897,8 +1118,18 @@ class MapOverlayCard extends HTMLElement {
       map.on("resize", () => this._placeForecastCtl());
     }
     this._buildPanel(root.querySelector(".panel"));
+    this._fitTime();
     this._show(this._idx);
-    root.querySelector(".recenter").addEventListener("click", () => map.setView(this._center() || center, c.zoom));
+    root.querySelector(".recenter").addEventListener("click", () => { this._userMoved(); map.setView(this._center() || center, c.zoom); });
+    if (c.forecast_button) {
+      map.on("dragstart", () => this._userMoved());
+      map.on("moveend", () => { clearTimeout(this._prefetchTimer); this._prefetchTimer = setTimeout(() => { if (this._map && this._forecast && !this._forecastOn) this._prefetchBase(); }, 2000); });
+      mapEl.addEventListener("wheel", () => this._userMoved(), { passive: true });
+      mapEl.addEventListener("dblclick", () => this._userMoved());
+      mapEl.addEventListener("keydown", (e) => { if (/^(Arrow|\+|-|=|_)/.test(e.key)) this._userMoved(); });
+      mapEl.addEventListener("touchstart", (e) => { if (e.touches.length > 1) this._userMoved(); }, { passive: true });
+      map.zoomControl?.getContainer()?.addEventListener("click", () => this._userMoved());
+    }
 
     this._refreshFrames();
     if (c.forecast_button) { this._loadForecast(); this._fTimer = setInterval(() => this._loadForecast(), FORECAST_REFRESH); }
@@ -915,6 +1146,17 @@ class MapOverlayCard extends HTMLElement {
     this._radarGen = (this._radarGen || 0) + 1;
     this._radarAbort?.abort(); this._radarAbort = null;
     clearTimeout(this._handoffTimer); this._handoffTimer = null;
+    clearTimeout(this._fRetry); this._fRetry = null; this._fView = null; this._fBad = null; this._fFails = 0; this._zoomBusy = false; this._zoomGoal = null;
+    clearTimeout(this._holdTimer); this._sizer = null; clearTimeout(this._prefetchTimer);
+    clearTimeout(this._radarTick); clearTimeout(this._radarRetry); clearTimeout(this._quakeRetry);
+    this._radarTick = this._radarRetry = this._quakeRetry = null; this._radarRetryN = 0; this._quakeFails = 0;
+    this._quakeAbort?.abort(); this._quakeAbort = null; this._quakeUpdated = null;
+    for (const f of this._frames || []) clearTimeout(f.reviving);
+    for (const t of this._laters || []) clearTimeout(t);
+    this._laters = null;
+    if (this._onOnline) window.removeEventListener("online", this._onOnline);
+    if (this._onVisible) document.removeEventListener("visibilitychange", this._onVisible);
+    this._onOnline = this._onVisible = null;
     clearInterval(this._fTimer); clearTimeout(this._fFlash); cancelAnimationFrame(this._fPlace); this._fAbort?.abort(); this._fStore?.clear();
     this._fTimer = this._fFlash = this._fAbort = this._fStore = this._forecast = this._fCatalog = this._fShown = this._fLayer = this._fBtn = this._fCtl = null;
     this._forecastOn = this._fDown = false;
@@ -928,6 +1170,7 @@ class MapOverlayCard extends HTMLElement {
     this._thawRadar();
     if (this._radarIncoming) { const leftover = this._radarIncoming; this._radarIncoming = null; this._discardRadar(leftover); }
     if (this._map) { this._map.remove(); this._map = null; }
+    this._radarDown = null; this._radarQueues = null; this._radarFocus = null; this._base = null; this._prefetched = null; this._nexradHost = null;
     this._frames = []; this._radarShown = null; this._radarPending = null; this._radarCache = null; this._radarIncoming = null;
     this._home = null; this._built = false; this._pendingInit = null;
   }
@@ -951,7 +1194,9 @@ class MapOverlayCard extends HTMLElement {
     const s = document.createElement("span"); s.className = "sep"; p.appendChild(s);
     this._radarBtn = btn("Radar", this._radarOn, () => {
       if (this._forecastOn) { this._setForecast(false, true); return true; }
-      this._radarOn = !this._radarOn; this._show(this._idx); return this._radarOn;
+      this._radarOn = !this._radarOn;
+      if (!this._radarOn) for (const f of this._frames) if (f !== this._frames[this._idx] && this._map.hasLayer(f.layer)) this._map.removeLayer(f.layer);
+      this._show(this._idx); this._pumpRadar(); return this._radarOn;
     });
     if (c.forecast_button) this._fBtn = btn("Forecast", false, () => { if (this._fDown) { this._flashForecastDown(); return false; } this._setForecast(!this._forecastOn); return this._forecastOn; }, FORECAST_TITLE);
     this._fBtn?.classList.add("forecast");
@@ -987,17 +1232,44 @@ class MapOverlayCard extends HTMLElement {
     const el = document.createElement("span"); el.className = "time";
     const sizer = document.createElement("span"); sizer.className = "sizer"; sizer.setAttribute("aria-hidden", "true");
     sizer.textContent = samples.join("\n");
+    this._fName = FORECAST_NAME;
+    if (this._config.forecast_button) {
+      this._sizer = sizer;
+      this._sizerFull = sizer.textContent;
+      this._sizerShort = samples.map((s) => s.endsWith(FORECAST_NAME) ? s.slice(0, -FORECAST_NAME.length) + FORECAST_SHORT : s).join("\n");
+    }
     this._timeText = document.createElement("span");
     el.append(sizer, this._timeText);
     return el;
+  }
+
+  _fitTime() {
+    const bar = this._bar;
+    if (!this._sizer || !bar || !this._config.forecast_button || !bar.clientWidth) return;
+    const cs = getComputedStyle(bar);
+    const room = bar.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const gap = parseFloat(cs.columnGap) || 0;
+    const ctl = this._radarCtl, was = ctl.style.display;
+    ctl.style.display = "";
+    this._sizer.textContent = this._sizerFull;
+    const kids = [...bar.children].flatMap((k) => (k === ctl ? [...k.children] : [k])).filter((k) => k.getClientRects().length);
+    const need = kids.reduce((a, k) => a + k.getBoundingClientRect().width, 0) + gap * Math.max(0, kids.length - 1);
+    ctl.style.display = was;
+    const name = need > room ? FORECAST_SHORT : FORECAST_NAME;
+    this._sizer.textContent = name === FORECAST_SHORT ? this._sizerShort : this._sizerFull;
+    if (name !== this._fName) {
+      const old = " · " + this._fName;
+      this._fName = name;
+      if (this._timeText.textContent.endsWith(old)) this._timeText.textContent = this._timeText.textContent.slice(0, -old.length) + " · " + name;
+    }
   }
 
   _timeStatus(text) { if (this._timeText && !this._forecastOn && !this._fFlash) this._timeText.textContent = text; }
 
   async _loadForecast() {
     this._fAbort?.abort();
+    clearTimeout(this._fRetry); this._fRetry = null;
     const ac = (this._fAbort = new AbortController());
-    const timer = setTimeout(() => ac.abort(), FORECAST_TIMEOUT);
     try {
       const latest = await forecastFetch(FORECAST_DATA + "conus/latest.json", "json", ac.signal);
       if (!forecastPath(latest?.catalog) || !latest.latest_cycle) throw new Error("Unexpected forecast index");
@@ -1006,21 +1278,60 @@ class MapOverlayCard extends HTMLElement {
       if (this._fAbort !== ac || !this._map) return;
       const next = forecastFrames(cat, this._config, Date.now());
       const cur = this._forecastOn ? this._forecast?.frames[this._fIdx]?.time : null;
+      const idx = cur ? next.frames.reduce((b, f, i) => (Math.abs(f.time - cur) < Math.abs(next.frames[b].time - cur) ? i : b), 0) : 0;
+      this._fStore = this._fStore || new ForecastStore();
+      if (this._forecastOn && cat !== this._fCatalog) await this._fStore.blob(next.frames[idx].url);
+      if (this._fAbort !== ac || !this._map) return;
+      const old = this._fCatalog;
       this._fCatalog = cat;
       this._forecast = next;
-      this._fIdx = cur ? next.frames.reduce((b, f, i) => (Math.abs(f.time - cur) < Math.abs(next.frames[b].time - cur) ? i : b), 0) : 0;
+      this._fIdx = idx;
+      this._fFails = 0;
+      this._fBad = new Set();
       this._setForecastDown(false);
       if (this._forecastOn) this._showForecast(this._fIdx);
+      else { this._fStore.blob(next.frames[0].url).catch(() => {}); this._prefetchBase(); }
+      if (old && old !== cat) this._fStore.prune(next.frames.map((f) => f.url));
     } catch (e) {
       if (this._fAbort !== ac || !this._map) return;
+      this._fFails = (this._fFails || 0) + 1;
+      this._fRetry = setTimeout(() => { this._fRetry = null; if (this._map) this._loadForecast(); }, Math.min(FORECAST_REFRESH, 15000 * 2 ** Math.min(5, this._fFails - 1)));
+      let usable = false;
+      if (this._fCatalog) { try { forecastFrames(this._fCatalog, this._config, Date.now()); usable = true; } catch (x) { usable = false; } }
+      if (usable && this._forecast) { console.warn("map-overlay-card: forecast refresh failed", e); return; }
       this._forecastFailed(e);
-    } finally { clearTimeout(timer); }
+    }
   }
 
   _forecastFailed(e) {
     console.warn("map-overlay-card: forecast failed", e);
     this._forecast = null;
     this._setForecastDown(true);
+    if (!this._fRetry) this._fRetry = setTimeout(() => { this._fRetry = null; if (this._map) this._loadForecast(); }, 30000);
+  }
+
+  _forecastFrameFailed(f, e) {
+    if (!this._forecastOn || !this._forecast) return;
+    this._fBad = this._fBad || new Set();
+    this._fBad.add(f.url);
+    const frames = this._forecast.frames;
+    if (this._fBad.size >= Math.min(4, frames.length) || (!this._fShown && this._fBad.size >= 2)) { this._forecastFailed(e); return; }
+    console.warn("map-overlay-card: forecast frame skipped", e);
+    const i = frames.indexOf(f);
+    if (i === this._fIdx) {
+      const to = this._forecastStep(i);
+      if (to >= 0 && to !== i) this._showForecast(to);
+      else this._forecastFailed(e);
+    }
+  }
+
+  _forecastStep(from) {
+    const frames = this._forecast?.frames || [];
+    for (let k = 1; k < frames.length; k++) {
+      const i = (from + k) % frames.length;
+      if (!this._fBad?.has(frames[i].url)) return i;
+    }
+    return -1;
   }
 
   _setForecastDown(down) {
@@ -1063,8 +1374,18 @@ class MapOverlayCard extends HTMLElement {
         catch (e) { this._forecastFailed(e); return; }
       }
       this._fStore = this._fStore || new ForecastStore();
+      this._fBad = new Set();
       this._fLayer.setOpacity(this._opacity);
       this._fLayer.addTo(this._map);
+      if (this._radarIncoming) {
+        clearTimeout(this._handoffTimer); this._handoffTimer = null;
+        this._radarGen++;
+        const leftover = this._radarIncoming; this._radarIncoming = null; this._radarFocus = null;
+        this._discardRadar(leftover);
+        this._radarPending = this._radarShown;
+      }
+      this._parkRadar();
+      this._forecastZoomOut();
     } else {
       this._map.removeLayer(this._fLayer);
       this._fLayer.setImage(null, null);
@@ -1073,7 +1394,10 @@ class MapOverlayCard extends HTMLElement {
       this._forecastOn = false;
       this._radarAttribution(true);
       this._radarOn = radarOn ?? this._radarBefore;
+      this._forecastZoomBack();
       this._show(this._idx);
+      this._syncRadar();
+      this._pumpRadar();
       this._restartAnim();
     }
     this._radarBtn.classList.toggle("on", this._radarOn);
@@ -1111,26 +1435,33 @@ class MapOverlayCard extends HTMLElement {
     const { frames, bounds } = this._forecast;
     this._fIdx = Math.max(0, Math.min(frames.length - 1, i));
     const f = frames[this._fIdx];
-    const next = frames[(this._fIdx + 1) % frames.length];
+    const next = frames[Math.max(0, this._forecastStep(this._fIdx))];
     const store = this._fStore;
-    this._timeText.textContent = forecastLabel(f.lead, formatTime(f.time));
+    const label = forecastLabel(f.lead, formatTime(f.time), this._fName);
     this._fRange.max = String(frames.length - 1);
     this._fRange.value = String(this._fIdx);
-    this._fEnd.textContent = leadText(frames.at(-1).lead);
+    this._fEnd.textContent = leadText(frames[frames.length - 1].lead);
     const paint = (img) => {
       if (!img || !this._forecastOn || this._fStore !== store || this._forecast?.frames[this._fIdx] !== f) return;
       this._fShown = f.url;
       this._fLayer.setImage(img, bounds);
+      this._timeText.textContent = label;
       store.keep([f.url, next.url]);
       if (next !== f) store.bitmap(next.url).catch(() => {});
     };
     store.keep([f.url, next.url, this._fShown]);
     const img = store.peek(f.url);
     if (img) paint(img);
-    else store.bitmap(f.url).then(paint, (e) => {
-      if (this._forecastOn && this._fStore === store && this._forecast?.frames[this._fIdx] === f) this._forecastFailed(e);
-    });
-    for (let k = 1; k <= FORECAST_AHEAD && k < frames.length; k++) store.blob(frames[(this._fIdx + k) % frames.length].url).catch(() => {});
+    else {
+      if (!this._fShown) this._timeText.textContent = "Forecast loading…";
+      store.bitmap(f.url).then(paint, (e) => {
+        if (this._forecastOn && this._fStore === store && this._forecast?.frames[this._fIdx] === f) this._forecastFrameFailed(f, e);
+      });
+    }
+    for (let k = 1; k <= FORECAST_AHEAD && k < frames.length; k++) {
+      const g = frames[(this._fIdx + k) % frames.length];
+      if (!this._fBad?.has(g.url)) store.blob(g.url).catch(() => {});
+    }
   }
 
   _tickForecast() {
@@ -1138,11 +1469,12 @@ class MapOverlayCard extends HTMLElement {
     if (!frames?.length) return;
     const last = frames.length - 1;
     if (this._fIdx === last && !this._hold) { this._hold = true; return; }
-    const to = this._fIdx >= last ? 0 : this._fIdx + 1;
+    const to = this._forecastStep(this._fIdx);
+    if (to < 0) return;
     if (!this._fStore.peek(frames[to].url)) {
       if (this._fShown === frames[this._fIdx].url) {
         const store = this._fStore, target = frames[to];
-        store.bitmap(target.url).catch((e) => { if (this._forecastOn && this._fStore === store) this._forecastFailed(e); });
+        store.bitmap(target.url).catch((e) => { if (this._forecastOn && this._fStore === store && this._forecast?.frames === frames) this._forecastFrameFailed(target, e); });
       }
       return;
     }
@@ -1150,9 +1482,63 @@ class MapOverlayCard extends HTMLElement {
     this._showForecast(to);
   }
 
+  _zoomTo(center, zoom) {
+    const map = this._map;
+    if (!map) return;
+    this._zoomGoal = { center, zoom };
+    if (this._zoomBusy) return;
+    const go = () => {
+      const g = this._zoomGoal;
+      this._zoomGoal = null;
+      if (this._map !== map || !g) { this._zoomBusy = false; return; }
+      this._zoomBusy = true;
+      const done = () => { clearTimeout(guard); map.off("moveend", done); setTimeout(() => { if (this._map !== map) return; this._zoomBusy = false; if (this._zoomGoal) go(); }, 0); };
+      const guard = setTimeout(done, 1500);
+      map.on("moveend", done);
+      const limit = map.options.zoomAnimationThreshold;
+      map.options.zoomAnimationThreshold = 22;
+      map.setView(g.center, g.zoom, { animate: true });
+      map.options.zoomAnimationThreshold = limit;
+    };
+    go();
+  }
+
+  _forecastZoomOut() {
+    const map = this._map, z = this._config.forecast_zoom;
+    this._fView = null;
+    if (!z || map.getZoom() <= z) return;
+    const center = map.getCenter();
+    this._fView = { center, zoom: map.getZoom(), moved: false };
+    this._zoomTo(center, z);
+  }
+
+  _forecastZoomBack() {
+    const v = this._fView;
+    this._fView = null;
+    if (v && !v.moved) this._zoomTo(v.center, v.zoom);
+  }
+
+  _prefetchBase() {
+    const map = this._map, z = this._config.forecast_zoom, base = this._base;
+    if (!map || !base || !z || map.getZoom() <= z) return;
+    const size = map.getSize(), p = map.project(map.getCenter(), z), n = 2 ** z;
+    const x0 = Math.floor((p.x - size.x / 2) / 256), x1 = Math.floor((p.x + size.x / 2) / 256);
+    const y0 = Math.max(0, Math.floor((p.y - size.y / 2) / 256)), y1 = Math.min(n - 1, Math.floor((p.y + size.y / 2) / 256));
+    const key = [z, x0, x1, y0, y1].join(":");
+    if (this._prefetched === key) return;
+    this._prefetched = key;
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+      const img = new Image();
+      img.referrerPolicy = "strict-origin-when-cross-origin";
+      img.src = L.Util.template(this._config.base_url, L.extend({ r: L.Browser.retina ? "@2x" : "", s: base._getSubdomain({ x, y }), x: ((x % n) + n) % n, y, "-y": n - 1 - y, z }, base.options));
+    }
+  }
+
+  _userMoved() { if (this._fView) this._fView.moved = true; }
+
   _toggle(layer) { if (this._map.hasLayer(layer)) { this._map.removeLayer(layer); return false; } layer.addTo(this._map); return true; }
 
-  _resolvedSource() {
+  _preferredSource() {
     const c = this._config;
     if (c.radar_source !== "auto") return c.radar_source;
     if (!this._map) return "rainviewer";
@@ -1160,6 +1546,34 @@ class MapOverlayCard extends HTMLElement {
     const ctr = this._map.getCenter();
     if (z >= RADAR_AUTO_ZOOM && radarCovers(c.radar_detail_source, ctr.lat, ctr.lng)) return c.radar_detail_source;
     return "rainviewer";
+  }
+
+  _sourceChain() {
+    const first = this._preferredSource();
+    const c = this._config;
+    const ctr = this._map?.getCenter();
+    const detail = c.radar_detail_source;
+    const other = detail === "nexrad" ? "nowcoast" : "nexrad";
+    const order = first === "rainviewer" ? [first, detail, other] : [first, first === "nexrad" ? "nowcoast" : "nexrad", "rainviewer"];
+    return order.filter((s, i) => i === 0 || s === "rainviewer" || (ctr && radarCovers(s, ctr.lat, ctr.lng)));
+  }
+
+  _resolvedSource() {
+    const chain = this._sourceChain();
+    const now = Date.now();
+    return chain.find((s) => !(this._radarDown?.get(s) > now)) || chain[0];
+  }
+
+  _sourceFailed(source, why) {
+    if (this._tornDown || !this._map) return false;
+    console.warn("map-overlay-card: radar source " + source + " failed", why);
+    this._radarDown = this._radarDown || new Map();
+    this._radarDown.set(source, Date.now() + RADAR_COOLDOWN);
+    this._radarCache?.delete(source);
+    const next = this._resolvedSource();
+    if (next === source || this._radarDown.get(next) > Date.now()) return false;
+    this._refreshFrames(false);
+    return true;
   }
 
   // Keep the current radar picture on screen across a hard zoom. A one-step animated
@@ -1199,6 +1613,8 @@ class MapOverlayCard extends HTMLElement {
     this._thawRadar();
     mapEl.appendChild(canvas);
     this._holdCanvas = canvas;
+    clearTimeout(this._holdTimer);
+    this._holdTimer = setTimeout(() => { if (this._holdCanvas === canvas) this._thawRadar(); }, 4000);
   }
 
   _thawRadar() {
@@ -1222,26 +1638,52 @@ class MapOverlayCard extends HTMLElement {
     this._refreshFrames(false);
   }
 
+  async _nexradScans(signal) {
+    const now = Date.now();
+    const span = this._hours("nexrad") * 3600000 + 3600000;
+    const q = "?operation=list&product=N0Q&radar=USCOMP&start=" + new Date(now - span).toISOString().slice(0, 16) + "Z&end=" + new Date(now + 600000).toISOString().slice(0, 16) + "Z";
+    const hosts = this._nexradHost ? [this._nexradHost, ...NEXRAD_HOSTS.filter((h) => h !== this._nexradHost)] : NEXRAD_HOSTS;
+    const ac = new AbortController();
+    const stop = () => ac.abort();
+    signal?.addEventListener("abort", stop);
+    const ask = async (host, wait) => {
+      if (wait) await sleep(wait, ac.signal);
+      const d = await fetchRetry(host + "/json/radar.py" + q, "json", { signal: ac.signal, tries: 2, timeout: 4000, delay: 300 });
+      const scans = (d?.scans || []).map((s) => Date.parse(s.ts)).filter(Number.isFinite).sort((a, b) => a - b);
+      if (!scans.length) throw new Error("NEXRAD: no scans listed");
+      return { host, scans };
+    };
+    try {
+      const r = await new Promise((resolve, reject) => {
+        let left = hosts.length;
+        hosts.forEach((h, i) => ask(h, i * 1500).then(resolve, (e) => { if (--left === 0) reject(e); }));
+      });
+      this._nexradHost = r.host;
+      return r;
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      throw new Error("NEXRAD unavailable");
+    } finally {
+      ac.abort();
+      signal?.removeEventListener("abort", stop);
+    }
+  }
+
   async _frameTimes(source, signal) {
     const c = this._config;
     if (source === "rainviewer") {
-      const r = await fetch(RV_API, { cache: "no-store", signal });
-      if (!r.ok) throw new Error(`RainViewer HTTP ${r.status}`);
-      const d = await r.json();
-      const size = (window.devicePixelRatio || 1) >= 2 ? 512 : 256;
-      let frames = (d.radar?.past || []).map((f) => ({ key: f.path, time: new Date(f.time * 1000), url: `${d.host}${f.path}/${size}/{z}/{x}/{y}/2/1_1.png` }));
-      // Plain RainViewer keeps every frame the API returns. Automatic mode honors radar history.
+      const d = await fetchRetry(RV_API, "json", { signal, timeout: 6000 });
+      const frames = (d.radar?.past || []).map((f) => ({ key: f.path, time: new Date(f.time * 1000), url: d.host + f.path + "/512/{z}/{x}/{y}/2/1_1.png" }));
       if (c.radar_source === "auto") {
         const cutoff = Date.now() - this._hours(source) * 3600000;
         const trimmed = frames.filter((f) => +f.time >= cutoff - 60000);
-        if (trimmed.length >= 2) frames = trimmed;
+        if (trimmed.length >= 2) return trimmed;
       }
       return frames;
     }
+    let avail, host;
     if (source === "nowcoast") {
-      const r = await fetch(NOWCOAST_CAPS, { cache: "no-store", signal });
-      if (!r.ok) throw new Error(`nowCOAST HTTP ${r.status}`);
-      const xml = new DOMParser().parseFromString(await r.text(), "text/xml");
+      const xml = new DOMParser().parseFromString(await fetchRetry(NOWCOAST_CAPS, "text", { signal, timeout: 6000 }), "text/xml");
       let dim = null;
       for (const layer of xml.getElementsByTagName("Layer")) {
         const name = [...layer.children].find((e) => e.localName === "Name")?.textContent;
@@ -1252,28 +1694,26 @@ class MapOverlayCard extends HTMLElement {
       }
       if (!dim) dim = [...xml.getElementsByTagName("Dimension")].find((e) => e.getAttribute("name") === "time");
       if (!dim) throw new Error("nowCOAST: no time dimension in capabilities");
-      const avail = dim.textContent.trim().split(",").map((t) => new Date(t.trim())).filter((d) => !Number.isNaN(+d)).sort((a, b) => a - b);
+      avail = dim.textContent.trim().split(",").map((t) => Date.parse(t.trim())).filter(Number.isFinite).sort((a, b) => a - b);
       if (!avail.length) throw new Error("nowCOAST: empty time list");
-      const latest = +avail[avail.length - 1];
-      const step = c.radar_step_minutes * 60000;
-      const n = Math.max(2, Math.floor((this._hours(source) * 3600000) / step) + 1);
-      const picked = [];
-      for (let i = n - 1; i >= 0; i--) {
-        const target = latest - i * step;
-        if (target < +avail[0] - step / 2) continue;
-        let best = avail[0];
-        for (const a of avail) if (Math.abs(a - target) < Math.abs(best - target)) best = a;
-        if (!picked.length || +picked[picked.length - 1] !== +best) picked.push(best);
-      }
-      return picked.map((t) => ({ key: t.toISOString(), time: t }));
+    } else {
+      ({ host, scans: avail } = await this._nexradScans(signal));
+      const settled = avail.filter((t) => t <= Date.now() - 5 * 60000);
+      if (settled.length) avail = settled;
     }
-    // NEXRAD (Iowa Environmental Mesonet): 5-minute composites, ~5-10 min latency.
+    const latest = avail[avail.length - 1];
     const step = c.radar_step_minutes * 60000;
-    const latest = Math.floor((Date.now() - 10 * 60000) / 300000) * 300000;
     const n = Math.max(2, Math.floor((this._hours(source) * 3600000) / step) + 1);
-    const out = [];
-    for (let i = n - 1; i >= 0; i--) { const t = new Date(latest - i * step); out.push({ key: t.toISOString(), time: t }); }
-    return out;
+    const picked = [];
+    for (let i = n - 1; i >= 0; i--) {
+      const target = latest - i * step;
+      if (target < avail[0] - step / 2) continue;
+      let best = avail[0];
+      for (const a of avail) if (Math.abs(a - target) < Math.abs(best - target)) best = a;
+      if (Math.abs(best - target) > Math.max(step / 2, 5 * 60000)) continue;
+      if (!picked.length || picked[picked.length - 1] !== best) picked.push(best);
+    }
+    return picked.map((ms) => { const t = new Date(ms); return { key: t.toISOString(), time: t, host }; });
   }
 
   _hours(source) { return Math.min(this._config.radar_hours, SOURCE_MAX_HOURS[source] || 24); }
@@ -1288,21 +1728,34 @@ class MapOverlayCard extends HTMLElement {
   }
 
   _radarLayer(f, source) {
-    const common = { opacity: 0, zIndex: 400 };
+    const maxZoom = Math.max(19, this._config.base_max_zoom);
+    const common = { opacity: 0, zIndex: 400, maxZoom, keepBuffer: 1, updateWhenIdle: false };
+    let layer;
     if (source === "rainviewer") {
-      return sharpRadarLayer(L.tileLayer(f.url, { ...common, maxNativeZoom: 7, maxZoom: 19, tileSize: 256, attribution: RADAR_ATTR.rainviewer }));
-    }
-    if (source === "nowcoast") {
-      return sharpRadarLayer(L.tileLayer.wms(NOWCOAST_WMS, {
-        ...common, layers: NOWCOAST_LAYER, format: "image/png", transparent: true, version: "1.1.1", tileSize: 512,
+      layer = L.tileLayer(f.url, { ...common, tileSize: 512, zoomOffset: -1, maxNativeZoom: 8, minZoom: 1, attribution: RADAR_ATTR.rainviewer });
+    } else if (source === "nowcoast") {
+      layer = L.tileLayer.wms(NOWCOAST_WMS, {
+        ...common, layers: NOWCOAST_LAYER, format: "image/png", transparent: true, version: "1.1.1", tileSize: 512, maxNativeZoom: RADAR_NATIVE_ZOOM,
         time: f.key.replace(/\.\d{3}Z$/, "Z"), attribution: RADAR_ATTR.nowcoast,
-      }));
+      });
+    } else {
+      layer = L.tileLayer.wms((f.host || NEXRAD_HOSTS[0]) + NEXRAD_PATH, {
+        ...common, className: this._config.radar_smoothing ? "radar-smooth" : "",
+        layers: "nexrad-n0q-wmst", format: "image/png", transparent: true, version: "1.1.1", tileSize: 512, zoomOffset: 0, maxNativeZoom: RADAR_NATIVE_ZOOM,
+        time: f.key.replace(/\.\d{3}Z$/, "Z"), attribution: RADAR_ATTR.nexrad,
+      });
     }
-    return sharpRadarLayer(L.tileLayer.wms(NEXRAD_WMS, {
-      ...common, className: this._config.radar_smoothing ? "radar-smooth" : "",
-      layers: "nexrad-n0q-wmst", format: "image/png", transparent: true, version: "1.1.1", tileSize: 512, zoomOffset: 0,
-      time: f.key.replace(/\.\d{3}Z$/, "Z"), attribution: RADAR_ATTR.nexrad,
-    }));
+    this._radarQueues = this._radarQueues || {};
+    const queue = (this._radarQueues[source] ||= source === "rainviewer" ? new TileQueue(8, 240, 30000) : new TileQueue(source === "nexrad" ? 6 : 8));
+    layer._rank = () => {
+      if (this._radarFocus === layer) return 0;
+      const i = this._frames.findIndex((x) => x.layer === layer);
+      if (i < 0) return 1;
+      return (i - this._idx + this._frames.length) % this._frames.length;
+    };
+    reliableTiles(layer, { queue, timeout: 8000, retries: [500, 1500, 4000] });
+    layer.on("load", () => this._radarProgress());
+    return sharpRadarLayer(layer);
   }
 
   async _framesFor(source, force, signal) {
@@ -1310,14 +1763,99 @@ class MapOverlayCard extends HTMLElement {
     const hit = this._radarCache?.get(source);
     if (!force && hit && Date.now() - hit.at < ttl) return hit.list.map((f) => ({ ...f, time: new Date(f.time) }));
     const list = await this._frameTimes(source, signal);
+    if (!list.length) throw new Error(source + ": no frames");
+    if (Date.now() - +list[list.length - 1].time > RADAR_STALE && this._sourceChain().some((s) => s !== source && !(this._radarDown?.get(s) > Date.now()))) throw new Error(source + ": frames are stale");
     this._radarCache = this._radarCache || new Map();
-    this._radarCache.set(source, { at: Date.now(), list: list.map((f) => ({ key: f.key, url: f.url, time: +f.time })) });
+    this._radarCache.set(source, { at: Date.now(), list: list.map((f) => ({ key: f.key, url: f.url, host: f.host, time: +f.time })) });
     return list;
   }
 
   _discardRadar(frames) {
     if (!this._map) return;
     for (const f of frames) if (f.layer && !this._frames.includes(f)) this._map.removeLayer(f.layer);
+  }
+
+  _attachFrame(f) {
+    if (f && this._map && !this._map.hasLayer(f.layer)) f.layer.addTo(this._map);
+  }
+
+  _parkRadar() {
+    if (!this._map) return;
+    for (const f of this._frames) if (this._map.hasLayer(f.layer)) this._map.removeLayer(f.layer);
+  }
+
+  _pumpRadar() {
+    if (this._tornDown || !this._map || !this._frames.length || this._forecastOn) return;
+    const cur = this._frames[this._idx];
+    this._attachFrame(cur);
+    if (!this._radarOn) return;
+    let busy = this._frames.filter((f) => this._map.hasLayer(f.layer) && f.layer._loading).length;
+    for (let k = 1; k < this._frames.length && busy < 3; k++) {
+      const f = this._frames[(this._idx + k) % this._frames.length];
+      if (this._map.hasLayer(f.layer)) continue;
+      this._attachFrame(f);
+      if (f.layer._loading) busy++;
+    }
+  }
+
+  _radarProgress() {
+    if (this._radarTick || this._tornDown) return;
+    this._radarTick = setTimeout(() => {
+      this._radarTick = null;
+      if (this._tornDown || !this._map) return;
+      this._checkRadar();
+      this._pumpRadar();
+    }, 0);
+  }
+
+  _checkRadar() {
+    const source = this._radarShown;
+    if (!source || this._radarPending !== source || !this._frames.length) return;
+    let ok = 0, bad = 0, failed = 0, ready = 0;
+    for (const f of this._frames) {
+      const s = tileStats(f.layer);
+      ok += s.ok; bad += s.bad;
+      if (s.failed) failed++;
+      if (s.ready) ready++;
+    }
+    const cur = this._frames[this._idx];
+    const s = tileStats(cur.layer);
+    if (bad && (bad > ok || (s.failed && !ready) || failed > Math.max(2, this._frames.length / 3))) {
+      if (!this._sourceFailed(source, bad + " tiles failed")) this._retryRadarLater();
+      return;
+    }
+    if (s.failed) {
+      const alt = this._nextReady(this._idx);
+      if (alt >= 0) this._show(alt);
+    }
+    for (const f of this._frames) {
+      if (!tileStats(f.layer).failed || f.revived > 2 || f.reviving) continue;
+      f.reviving = setTimeout(() => {
+        f.reviving = null;
+        f.revived = (f.revived || 0) + 1;
+        if (this._map && this._frames.includes(f) && this._map.hasLayer(f.layer) && tileStats(f.layer).failed) f.layer.redraw();
+      }, 15000);
+    }
+  }
+
+  _retryRadarLater() {
+    if (this._radarRetry || this._tornDown) return;
+    this._radarRetryN = (this._radarRetryN || 0) + 1;
+    const wait = Math.min(60000, 5000 * 2 ** Math.min(4, this._radarRetryN - 1));
+    this._radarRetry = setTimeout(() => {
+      this._radarRetry = null;
+      this._radarDown?.clear();
+      this._refreshFrames(true);
+    }, wait);
+  }
+
+  _nextReady(from) {
+    const n = this._frames.length;
+    for (let k = 1; k <= n; k++) {
+      const i = (from + k) % n;
+      if (tileStats(this._frames[i].layer).ready) return i;
+    }
+    return -1;
   }
 
   async _refreshFrames(force) {
@@ -1336,33 +1874,41 @@ class MapOverlayCard extends HTMLElement {
       if (ac.signal.aborted || gen !== this._radarGen || this._tornDown) return;
       this._radarPending = this._radarShown;
       console.warn("map-overlay-card: radar frame list failed", e);
+      if (this._radarShown === source && this._frames.length && Date.now() - +this._frames[this._frames.length - 1].time < RADAR_STALE) {
+        this._retryRadarLater();
+        return;
+      }
+      if (this._sourceFailed(source, e)) return;
       if (this._timeEl && !this._frames.length) this._timeStatus("Radar unavailable");
+      this._retryRadarLater();
       return;
     }
     if (this._tornDown || !this._map || gen !== this._radarGen) return;
+    this._radarRetryN = 0;
     const switching = this._radarShown != null && this._radarShown !== source && this._frames.length > 0;
-    if (switching && !list.length) { this._radarPending = this._radarShown; if (this._timeEl) this._timeStatus("Radar unavailable"); return; }
-    const reuse = new Map((switching ? [] : this._frames).map((f) => [f.key, f]));
+    const reuse = new Map((switching ? [] : this._frames).filter((f) => !tileStats(f.layer).failed).map((f) => [f.key, f]));
     const next = list.map((f) => reuse.get(f.key) || { ...f, source, layer: this._makeLayer(f, source) });
-    const showAt = switching ? this._matchFrame(next) : Math.min(this._idx, Math.max(0, next.length - 1));
-    const ordered = next[showAt] ? [next[showAt], ...next.filter((_, i) => i !== showAt)] : next;
-    const layer = next[showAt]?.layer;
+    const showAt = switching ? this._matchFrame(next) : this._frames.length ? Math.min(this._idx, next.length - 1) : next.length - 1;
+    const layer = next[showAt].layer;
     const wait = Boolean(switching && this._radarOn && layer);
     const commit = () => {
       if (this._radarIncoming === next) this._radarIncoming = null;
+      this._radarFocus = null;
       if (this._tornDown || !this._map || gen !== this._radarGen) { this._discardRadar(next); return; }
       const drop = this._frames.filter((f) => !next.includes(f));
       this._frames = next;
       this._radarShown = source;
       this._radarPending = source;
-      this._idx = !switching && !this._playing ? Math.max(0, next.length - 1) : showAt;
+      this._idx = !switching && !this._playing ? next.length - 1 : showAt;
+      if (!this._forecastOn) this._attachFrame(next[this._idx]);
       this._show(this._idx);
-      for (const f of drop) this._map.removeLayer(f.layer);
-      // Leave the held picture up for this paint, then drop it once the new tiles are on screen.
+      for (const f of drop) { clearTimeout(f.reviving); this._map.removeLayer(f.layer); }
+      this._pumpRadar();
       requestAnimationFrame(() => { if (gen === this._radarGen) this._thawRadar(); });
     };
     if (wait) {
       this._radarIncoming = next;
+      this._radarFocus = layer;
       let started = false;
       const go = () => {
         if (started) return;
@@ -1374,16 +1920,25 @@ class MapOverlayCard extends HTMLElement {
             this._discardRadar(next);
             return;
           }
+          const s = tileStats(layer);
+          if (s.failed && s.ok < s.n / 2) {
+            this._radarIncoming = null; this._radarFocus = null;
+            this._discardRadar(next);
+            this._radarPending = this._radarShown;
+            if (!this._sourceFailed(source, "switch tiles failed")) this._retryRadarLater();
+            return;
+          }
           commit();
         };
-        // One frame for tile opacity, then the next frame swaps so the old picture stays up until the new one is drawn.
         requestAnimationFrame(() => requestAnimationFrame(finish));
       };
       layer.once("load", go);
       this._handoffTimer = setTimeout(go, 8000);
+      this._attachFrame(next[showAt]);
+      return;
     }
-    for (const f of ordered) if (!this._map.hasLayer(f.layer)) f.layer.addTo(this._map);
-    if (!wait) commit();
+    if (!this._forecastOn) this._attachFrame(next[showAt]);
+    commit();
   }
 
   // Keep the loop on the closest time so a source switch doesn't jump to the start.
@@ -1406,15 +1961,15 @@ class MapOverlayCard extends HTMLElement {
     }
     if (this._radarCtl) this._radarCtl.style.display = this._radarOn ? "" : "none";
     if (!this._radarOn && this._timeEl) {
-      // Radar off: show when the map/traffic was last updated instead of a radar frame time.
       this._timeStatus("Updated " + formatTime(this._lastUpdate || new Date()));
     }
     if (!this._frames.length) return;
     this._idx = i;
+    this._attachFrame(this._frames[i]);
     this._frames.forEach((f, j) => f.layer.setOpacity(this._radarOn && j === i ? this._opacity : 0));
     const f = this._frames[i];
     if (this._timeEl && this._radarOn && !this._fFlash) {
-      const who = this._config.radar_source === "auto" && this._radarShown ? ` · ${RADAR_NAMES[this._radarShown]}` : "";
+      const who = this._config.radar_source === "auto" && this._radarShown ? " · " + RADAR_NAMES[this._radarShown] : "";
       this._timeText.textContent = formatTime(f.time) + (i === this._frames.length - 1 ? " (latest)" : "") + who;
     }
   }
@@ -1428,14 +1983,28 @@ class MapOverlayCard extends HTMLElement {
     }
     if (this._playing) {
       this._animTimer = setInterval(() => {
-        if (!this._frames.length) return;
-        // hold a little longer on the latest frame
+        if (!this._frames.length || !this._radarOn) return;
         const last = this._frames.length - 1;
+        const cur = tileStats(this._frames[this._idx].layer);
+        if (!cur.ready && !cur.failed) { this._pumpRadar(); return; }
         if (this._idx === last && !this._hold) { this._hold = true; return; }
+        let to = -1;
+        for (let k = 1; k < this._frames.length; k++) {
+          const i = (this._idx + k) % this._frames.length;
+          const s = tileStats(this._frames[i].layer);
+          if (s.ready) { to = i; break; }
+          if (!s.failed) break;
+        }
+        if (to < 0) { this._pumpRadar(); return; }
         this._hold = false;
-        this._show(this._idx >= last ? 0 : this._idx + 1);
+        this._show(to);
       }, this._frameMs);
-    } else if (this._frames.length) this._show(this._frames.length - 1);
+    } else if (this._frames.length) {
+      const last = this._frames.length - 1;
+      const s = tileStats(this._frames[last].layer);
+      const alt = s.failed ? this._nextReady(last) : -1;
+      this._show(alt >= 0 ? alt : last);
+    }
   }
 
   _updateHome() {
@@ -1454,7 +2023,7 @@ class MapOverlayCard extends HTMLElement {
 // saved config stays minimal and never gains home coordinates unless the pin is set.
 const FORM_DEFAULT_KEYS = ["zoom", "height", "radar_source", "radar_detail_source", "radar_hours", "radar_step_minutes", "radar_opacity",
   "traffic_refresh_minutes", "radar_refresh_minutes", "show_radar", "show_flow", "show_incidents", "show_people",
-  "show_zones", "show_quakes", "quake_min_magnitude", "quake_refresh_minutes", "quake_units", "full_height", "dark", "autoplay", "show_home_marker", "radar_smoothing", "forecast_button", "forecast_hours", "forecast_step_minutes"];
+  "show_zones", "show_quakes", "quake_min_magnitude", "quake_refresh_minutes", "quake_units", "full_height", "dark", "autoplay", "show_home_marker", "radar_smoothing", "forecast_button", "forecast_hours", "forecast_step_minutes", "forecast_zoom"];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function formData(config) {
   const d = {};
@@ -1559,6 +2128,22 @@ const PILL_H = 50, PILL_W = 220;
 // Sharp avatars: browsers shrink a 512px photo to 40px in one step, which aliases/blurs. Pre-scale once per
 // image to exactly 40 x devicePixelRatio with stepwise halving + high-quality smoothing, cover-cropped square.
 const AV = 40, _sharp = new Map();
+const _picTries = new Map();
+window.__mocPicFailed = (img) => {
+  const url = img.getAttribute("src");
+  console.warn("map-overlay-card: picture failed to load", img.src);
+  const host = img.closest(".person, .people-group")?._mocOwner;
+  img.remove();
+  const n = (_picTries.get(url) || 0) + 1;
+  if (!host || !url || n > 4) return;
+  _picTries.set(url, n);
+  host._later(() => {
+    const probe = new Image();
+    probe.onload = () => { _picTries.delete(url); if (host._map) host._renderPeople(); };
+    probe.onerror = () => host._retryPic(url, n);
+    probe.src = url;
+  }, 3000 * 2 ** (n - 1));
+};
 window.__mocSharpen = (img) => {
   if (img.dataset.sharp || !img.naturalWidth) return;
   const dpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1)), px = Math.round(AV * dpr), key = img.src + "@" + px;

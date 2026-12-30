@@ -48,7 +48,12 @@ The free tier covers 50,000 traffic tile requests a day. The key is stored in yo
 ### Radar
 Press play to loop the last few hours. The label shows the time of each frame. Speed and opacity sit next to it. With radar off, the label shows when the map was last updated.
 
-With Radar source set to Automatic, zooming out uses RainViewer and zooming to 8 or closer uses Iowa NEXRAD where US radar covers. Set Zoomed-in radar to nowCOAST if you want that instead. The time label shows which source is on. Play keeps going, on the same frame time. Past US radar coverage, including well offshore, it stays on RainViewer. A high-resolution screen loads 512px RainViewer tiles.
+With Radar source set to Automatic, zooming out uses RainViewer and zooming to 8 or closer uses Iowa NEXRAD where US radar covers. Set Zoomed-in radar to nowCOAST if you want that instead. The time label shows which source is on. Play keeps going, on the same frame time. Past US radar coverage, including well offshore, it stays on RainViewer. RainViewer loads 512px tiles to stay within its request limit.
+
+If a radar source can't be reached or stops sending images, the card switches to the next source that covers the map center and tries the chosen one again later. Above zoom 10, NEXRAD and nowCOAST images are enlarged instead of reloaded, so radar stays visible up to the map's highest zoom. The loop waits for each frame to finish loading before showing it.
+
+### Forecast
+With the Forecast button on, the map zooms out to the Forecast zoom level if it is closer than that. Turning Forecast off returns to the earlier view unless you moved or zoomed the map in between. The label shows how far ahead each frame is, for example "in 2h 30m".
 
 ### Traffic flow
 ![Traffic flow](docs/images/traffic-flow.png)
@@ -102,6 +107,7 @@ In a sections view the card starts full width and fills the screen height (**Ful
 | Forecast button | `forecast_button` | off | Adds a Forecast button next to Radar. Turning it on turns radar off |
 | Forecast ahead (h) | `forecast_hours` | 18 | Hours of forecast to show, 1-18 |
 | Forecast step | `forecast_step_minutes` | 15 | 15, 30 or 60 minutes between forecast frames |
+| Forecast zoom | `forecast_zoom` | 8 | Zoom out to this level while Forecast is on; 0 keeps the current zoom |
 | Autoplay radar | `autoplay` | on | Start the loop by itself |
 | Smooth NEXRAD | `radar_smoothing` | off | Softens blocky NEXRAD cells |
 | Radar refresh (min) | `radar_refresh_minutes` | 5 | How often to look for new frames |
