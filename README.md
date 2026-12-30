@@ -2,7 +2,7 @@
 
 A Home Assistant dashboard card that puts traffic, weather radar, people and earthquakes on one map.
 
-![Radar loop with traffic](docs/images/radar-traffic.gif)
+![Map in full screen mode](docs/images/map.png)
 
 ## What it does
 
@@ -33,7 +33,7 @@ Or jump straight to it in the Marketplace:
 2. Click **+ Add card** and search for **Map Overlay Card**.
 3. Paste your TomTom key (see below) and click **Save**.
 
-The map centers on your Home Assistant home location. To center it somewhere else, move the pin in **Map center**.
+The map opens centered on your Home Assistant home location. To open it somewhere else, change **Default location** in the card settings (see [Default location](#default-location)).
 
 ### Free TomTom key (for traffic)
 
@@ -52,31 +52,42 @@ With Radar source set to Automatic, zooming out uses RainViewer and zooming to 8
 
 If a radar source can't be reached or stops sending images, the card switches to the next source that covers the map center and tries the chosen one again later. Above zoom 10, NEXRAD and nowCOAST images are enlarged instead of reloaded, so radar stays visible up to the map's highest zoom. The loop waits for each frame to finish loading before showing it.
 
+![Radar over the northeastern US](docs/images/radar.png)
+
 ### Forecast
 Turn on **Forecast button** to add a Forecast button next to Radar. It plays simulated radar from the NOAA RRFS model, with images from [Forecast Eagle](https://forecasteagle.com/rrfs/conus/refc). Coverage is the continental US (CONUS) only. While Forecast is on, the regular radar is off.
 
 When you turn Forecast on, the map zooms out to the Forecast zoom level if it is closer than that. Turning Forecast off returns to the earlier view unless you moved or zoomed the map in between. The label shows how far ahead each frame is, for example "in 2h 30m".
 
-### Traffic flow
-![Traffic flow](docs/images/traffic-flow.png)
+![Forecast radar over the northeastern US](docs/images/forecast.png)
 
-### Traffic incidents
-![Traffic incidents](docs/images/traffic-incidents.png)
+**Note: forecast radar covers the continental US only.** Outside the continental US the Forecast layer is empty.
+
+### Traffic flow and incidents
+With a TomTom key, traffic flow colors the roads by speed and incidents show as markers. Use the **Flow** and **Incidents** buttons to turn each one on or off.
+
+![Traffic flow and incidents in Los Angeles](docs/images/flow-incidents.png)
 
 ### People and zones
 Each person shows as a pill with their picture (or initials) and name. People close together share one bubble that points at their location; zoom in to split them. Tap a person to open their details. Zones are drawn as circles.
 
-![People and zones](docs/images/people-zones.png)
+![People and zones in Chicago](docs/images/people-zones.png)
 
 By default every person with GPS is shown, plus any GPS device tracker that doesn't belong to a person. A phone that belongs to a person is shown as that person, not twice.
 
 ### Earthquakes
 Dots show the magnitude, from yellow (small) to red (6+). Tap one for place, magnitude, time and how long ago, distance from home, depth, felt reports, MMI/CDI, PAGER alert, tsunami flag, status and a link to the USGS page.
 
-![Earthquakes](docs/images/earthquakes.png)
+![Earthquakes around Los Angeles](docs/images/earthquakes.png)
 
-### Dark map
-![Dark map](docs/images/dark-map.png)
+### Default location
+By default the map opens on your Home Assistant home location (`zone.home`, or the home coordinates in your Home Assistant settings). **Default location** in the card settings lets you change where it opens:
+
+- **Home (default)**: your Home Assistant home location.
+- **A zone**: pick one of your zones. If that zone is missing, the map opens on home.
+- **Custom location**: pick a spot on the map, or type `latitude`/`longitude` in YAML.
+
+**Zoom** sets the starting zoom for all three. Cards that already set `location` or `latitude`/`longitude` keep opening there.
 
 ### Changing a person's name or picture
 In the card editor, open **Names** to type a different name, or **Pictures** to upload one. Home Assistant's crop dialog opens, the same one used in Settings > People:
@@ -91,10 +102,16 @@ In a sections view the card starts full width and fills the screen height (**Ful
 
 ## Settings
 
+Everything can be set in the visual card editor:
+
+![Card settings editor](docs/images/editor.png)
+
 | Editor name | YAML key | Default | What it does |
 |---|---|---|---|
 | TomTom API key | `tomtom_key` | none | Turns on traffic |
-| Map center | `location` | home | Where the map centers (`latitude`/`longitude` also work in YAML) |
+| Default location | `default_location` | `home` | Where the map opens: `home`, `zone` or `custom` |
+| Zone | `default_zone` | none | Zone entity used when Default location is `zone` |
+| Custom location | `location` | none | Spot used when Default location is `custom` (`latitude`/`longitude` also work in YAML) |
 | Zoom | `zoom` | 10 | Starting zoom, 1-19 |
 | Map height (px) | `height` | 450 | Height outside a sized grid cell |
 | Full screen mode | `full_height` | on | Map fills the screen height |
@@ -106,7 +123,7 @@ In a sections view the card starts full width and fills the screen height (**Ful
 | Radar history (h) | `radar_hours` | 3 | Loop length; max nowCOAST 8, NEXRAD 24, RainViewer 2 |
 | Frame step (min) | `radar_step_minutes` | 10 | Minutes between frames |
 | Radar opacity | `radar_opacity` | 0.6 | 0 to 1 |
-| Forecast button | `forecast_button` | off | Adds a Forecast button next to Radar. Turning it on turns radar off |
+| Forecast button | `forecast_button` | off | Adds a Forecast button next to Radar. Turning it on turns radar off. Forecast radar covers the continental US only |
 | Forecast ahead (h) | `forecast_hours` | 18 | Hours of forecast to show, 1-18 |
 | Forecast step | `forecast_step_minutes` | 15 | 15, 30 or 60 minutes between forecast frames |
 | Forecast zoom | `forecast_zoom` | 8 | Zoom out to this level while Forecast is on; 0 keeps the current zoom |

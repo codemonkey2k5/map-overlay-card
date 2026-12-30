@@ -8,6 +8,8 @@ const DEFAULTS = {
   latitude: null, // null = use the Home Assistant home location (hass.config)
   longitude: null,
   location: null, // { latitude, longitude } as written by the visual editor's location picker
+  default_location: null, // null = home, unless latitude/longitude are set (then custom, as before); "home" | "zone" | "custom"
+  default_zone: null, // zone entity used when default_location is "zone"
   zoom: 10,
   height: 450,
   dark: false,
@@ -348,6 +350,8 @@ export function validateConfig(input) {
     c.latitude = c.location.latitude; c.longitude = c.location.longitude;
   }
   if (c.latitude != null || c.longitude != null) { num(c, "latitude", -90, 90); num(c, "longitude", -180, 180); }
+  if (c.default_location != null && !["home", "zone", "custom"].includes(c.default_location)) fail("'default_location' must be 'home', 'zone' or 'custom'");
+  if (c.default_zone != null && (typeof c.default_zone !== "string" || !/^zone\.[a-z0-9_]+$/.test(c.default_zone))) fail("'default_zone' must be a zone entity id");
   num(c, "zoom", 1, 19);
   num(c, "quake_min_magnitude", -1, 10);
   if (!["imperial", "metric"].includes(c.quake_units)) fail("'quake_units' must be 'imperial' or 'metric'");
@@ -459,7 +463,7 @@ ha-card { overflow:hidden; position:relative; }
 `;
 
 const LABELS = {
-  tomtom_key: "TomTom API key", location: "Map center (empty = home)", zoom: "Zoom", height: "Map height (px)",
+  tomtom_key: "TomTom API key", default_location: "Default location", default_zone: "Zone", location: "Custom location", zoom: "Zoom", height: "Map height (px)",
   full_height: "Full screen mode", radar_source: "Radar source", radar_hours: "Radar history (h)",
   radar_step_minutes: "Frame step (min)", radar_opacity: "Radar opacity",
   traffic_refresh_minutes: "Traffic refresh (min)", radar_refresh_minutes: "Radar refresh (min)",
@@ -492,6 +496,9 @@ const radarHelper = (src, detail) => {
 };
 const HELPERS = {
   tomtom_key: "Optional. Enables traffic.",
+  default_location: "Where the map opens. Home = your Home Assistant home location",
+  default_zone: "The map opens centered on this zone",
+  location: "The map opens here",
   full_height: "In Layout, turn Auto height on.",
   entities: "Empty = everyone with GPS",
   show_zones: "Areas like Home or Work (see README)",
@@ -813,6 +820,12 @@ class MapOverlayCard extends HTMLElement {
     return {
       schema: [
         { name: "tomtom_key", selector: { text: { type: "password" } } },
+        { name: "default_location", selector: { select: { mode: "dropdown", options: [
+          { value: "home", label: "Home (default)" },
+          { value: "zone", label: "A zone" },
+          { value: "custom", label: "Custom location" },
+        ] } } },
+        { name: "default_zone", selector: { entity: { filter: [{ domain: "zone" }] } } },
         { name: "location", selector: { location: {} } },
         { type: "grid", name: "", schema: [
           { name: "zoom", selector: { number: { min: 1, max: 19, mode: "box" } } },
@@ -880,17 +893,23 @@ class MapOverlayCard extends HTMLElement {
     };
   }
 
+  // Where the map opens: Home (zone.home, else HA config), a chosen zone, or custom coordinates.
+  // Without default_location, saved latitude/longitude (or location) still mean custom, as before.
   _center() {
     const c = this._config;
-    if (typeof c.latitude === "number" && typeof c.longitude === "number") return [c.latitude, c.longitude];
-    const hc = this._hass?.config;
-    if (hc && typeof hc.latitude === "number" && typeof hc.longitude === "number") return [hc.latitude, hc.longitude];
-    return null;
+    const custom = () => (typeof c.latitude === "number" && typeof c.longitude === "number" ? [c.latitude, c.longitude] : null);
+    const mode = c.default_location || (custom() ? "custom" : "home");
+    if (mode === "custom" && custom()) return custom();
+    if (mode === "zone" && c.default_zone) {
+      const z = this._hass?.states?.[c.default_zone]?.attributes;
+      if (z && typeof z.latitude === "number" && typeof z.longitude === "number") return [z.latitude, z.longitude];
+    }
+    return this._home_ll();
   }
 
   // Home location: zone.home, else HA config.
   _home_ll() {
-    const z = this._hass?.states?.["zone.home"]?.attributes;
+    const z = this._hass?.states?.[this._config?.home_entity || "zone.home"]?.attributes;
     if (z && typeof z.latitude === "number" && typeof z.longitude === "number") return [z.latitude, z.longitude];
     const hc = this._hass?.config;
     return hc && typeof hc.latitude === "number" ? [hc.latitude, hc.longitude] : null;
@@ -1167,6 +1186,8 @@ class MapOverlayCard extends HTMLElement {
     const host = composedAncestors(this).find((n) => n.localName === "hui-root");
     if (host) for (const sel of [".header", ".tab-bar", "hui-view-container"]) { const el = host.shadowRoot.querySelector(sel); if (el) this._fitRo.observe(el); }
     this._fitFrame = requestAnimationFrame(() => this._fitPanel());
+    const stack = composedAncestors(this).find((n) => n.localName === "layout-card");
+    if (stack) this._fitRo.observe(stack);
   }
 
   _fitPanel() {
@@ -1174,8 +1195,8 @@ class MapOverlayCard extends HTMLElement {
     if (!this._built || !w || !this.isConnected || !this._config) return;
     const c = this._config;
     const up = composedAncestors(this);
-    w.classList.toggle("docked", !!c.full_height && this._layout === "panel");
-    const panel = this._layout === "panel" ? up.find((n) => n.localName === "hui-panel-view") : null;
+    const panel = up.find((n) => n.localName === "hui-panel-view") || null;
+    w.classList.toggle("docked", !!c.full_height && (this._layout === "panel" || !!panel));
     if (!panel) return;
     const options = up.slice(0, up.indexOf(panel)).find((n) => n.localName === "hui-card-options");
     if (!options && !c.full_height) return;
@@ -2425,7 +2446,15 @@ function formData(config) {
   out.forecast_step_minutes = String(out.forecast_step_minutes);
   // YAML latitude/longitude: show them on the pin instead of the home location.
   if (!config.location && typeof config.latitude === "number" && typeof config.longitude === "number") out.location = { latitude: config.latitude, longitude: config.longitude };
+  out.default_location = defaultMode(config);
   return out;
+}
+// Effective default location mode shown in the editor.
+function defaultMode(config) {
+  if (["home", "zone", "custom"].includes(config.default_location)) return config.default_location;
+  const loc = config.location;
+  const hasLoc = (loc && typeof loc.latitude === "number" && typeof loc.longitude === "number") || (typeof config.latitude === "number" && typeof config.longitude === "number");
+  return hasLoc ? "custom" : "home";
 }
 function formToConfig(orig, data) {
   const out = { ...orig };
@@ -2436,6 +2465,12 @@ function formToConfig(orig, data) {
     if (empty) { if (had && k !== "tomtom_key") delete out[k]; continue; }
     if (k === "location" && !had && v.latitude === orig.latitude && v.longitude === orig.longitude) continue; // pin not moved
     if (k === "location" && !had && "latitude" in orig) { delete out.latitude; delete out.longitude; } // moved: location replaces flat coords
+    if (k === "default_location") {
+      // Keep YAML minimal: only store a mode that differs from what the other keys already imply.
+      const implied = defaultMode({ ...orig, default_location: null });
+      if (v === "home" && implied === "home") { delete out.default_location; continue; }
+      if (v === implied && v === "custom" && !("default_location" in orig)) { delete out.default_location; continue; }
+    }
     if (!had && k in DEFAULTS && same(v, DEFAULTS[k])) continue; // unchanged default: keep YAML minimal
     if (!had && k === "tomtom_key" && v === "") continue;
     out[k] = v;
@@ -2453,12 +2488,15 @@ class MapOverlayCardEditor extends HTMLElement {
     if (!this._config || !this._hass) return;
     const f = MapOverlayCard.getConfigForm();
     // Radar history max follows the selected source.
+    const mode = defaultMode(this._config);
     const src = this._config.radar_source || DEFAULTS.radar_source;
     const detail = this._config.radar_detail_source || DEFAULTS.radar_detail_source;
     const hoursSrc = src === "auto" ? detail : src;
     const fix = (sch) => sch.flatMap((x) => {
       if (x.schema) return [{ ...x, schema: fix(x.schema) }];
       if (x.name === "radar_detail_source" && src !== "auto") return [];
+      if (x.name === "default_zone" && mode !== "zone") return [];
+      if (x.name === "location" && mode !== "custom") return [];
       if (x.name === "radar_hours") return [{ ...x, selector: { number: { ...x.selector.number, max: SOURCE_MAX_HOURS[hoursSrc] } } }];
       return [x];
     });
