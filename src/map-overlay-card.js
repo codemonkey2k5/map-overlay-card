@@ -23,6 +23,9 @@ const DEFAULTS = {
   radar_hours: 3,
   radar_step_minutes: 10,
   radar_opacity: 0.6,
+  forecast_button: false,
+  forecast_hours: 18,
+  forecast_step_minutes: 15,
   frame_ms: 600,
   show_home_marker: true,
   home_entity: "zone.home",
@@ -139,6 +142,9 @@ export function validateConfig(input) {
   if (!["nowcoast", "nexrad"].includes(c.radar_detail_source)) fail("'radar_detail_source' must be 'nowcoast' or 'nexrad'");
   if (c.radar_source === "nexrad" && c.radar_step_minutes % 5) fail("'radar_step_minutes' must be a multiple of 5 for radar_source nexrad");
   if (c.radar_source === "auto" && c.radar_detail_source === "nexrad" && c.radar_step_minutes % 5) fail("'radar_step_minutes' must be a multiple of 5 when automatic radar uses NEXRAD");
+  bool(c, "forecast_button");
+  num(c, "forecast_hours", 1, 18);
+  if (!FORECAST_STEPS.includes(c.forecast_step_minutes)) fail("'forecast_step_minutes' must be 15, 30 or 60");
   num(c, "radar_opacity", 0, 1); num(c, "frame_ms", 100, 5000);
   for (const k of ["show_quakes", "full_height", "show_people", "show_zones", "radar_smoothing", "dark", "show_flow", "show_incidents", "show_radar", "show_home_marker", "autoplay"]) bool(c, k);
   if (typeof c.tomtom_key !== "string") fail("'tomtom_key' must be a string");
@@ -210,6 +216,19 @@ ha-card { overflow:hidden; position:relative; }
 .qpop table { border-collapse:collapse; margin:4px 0; }
 .qpop th { text-align:left; font-weight:600; padding:1px 8px 1px 0; color:#555; vertical-align:top; }
 .qpop td { padding:1px 0; }
+.panel button.forecast.down { opacity:.45; border-style:dashed; cursor:not-allowed; }
+.fctl { position:absolute; z-index:1000; left:10px; bottom:calc(var(--moc-bar-h, 40px) + 28px); display:flex; align-items:center; gap:8px; padding:6px 8px;
+  border-radius:10px; background:rgba(255,255,255,.9); color:#111; font:15px/1.2 system-ui,sans-serif; box-shadow:0 1px 4px rgba(0,0,0,.3); -webkit-font-smoothing:antialiased; }
+.fctl.dark { background:rgba(30,30,30,.92); color:#eee; }
+.fctl[hidden] { display:none; }
+.fctl button { font:inherit; width:32px; padding:3px 0; text-align:center; border:1px solid #888; background:transparent; color:inherit; border-radius:6px; cursor:pointer; }
+.fctl input[type=range] { width:220px; margin:0; }
+.wrap:not(.docked) .fctl { bottom:calc(var(--moc-bar-h, 40px) + 50px); }
+.fctl .span { font-variant-numeric:tabular-nums; white-space:nowrap; }
+.forecast-frame { position:absolute; left:0; top:0; pointer-events:none; }
+.fctl { max-width:calc(100% - 36px); }
+.fctl input[type=range] { flex:0 1 220px; min-width:60px; }
+.fctl > :not(input) { flex:none; }
 .sep { width:1px; align-self:stretch; background:#999; opacity:.5; }
 `;
 
@@ -223,6 +242,7 @@ const LABELS = {
   show_quakes: "Earthquakes", quake_min_magnitude: "Min magnitude", quake_radius: "Radius", quake_units: "Units", quake_refresh_minutes: "Quake refresh (min)",
   dark: "Dark map", radar_smoothing: "Smooth NEXRAD", autoplay: "Autoplay radar", show_home_marker: "Home marker",
   radar_detail_source: "Zoomed-in radar",
+  forecast_button: "Forecast button", forecast_hours: "Forecast ahead (h)", forecast_step_minutes: "Forecast step",
 };
 const RADAR_NAMES = { nowcoast: "nowCOAST", nexrad: "NEXRAD", rainviewer: "RainViewer" };
 const TIME_FORMAT = { weekday: "short", hour: "numeric", minute: "2-digit" };
@@ -253,7 +273,147 @@ const HELPERS = {
   quake_min_magnitude: "Last 24 h, from USGS",
   radar_detail_source: "From zoom 8, where it has coverage",
   radar_smoothing: "Iowa NEXRAD only",
+  forecast_button: "Simulated radar for the continental US",
+  forecast_hours: "From now, up to 18 h",
+  forecast_step_minutes: "Time between forecast frames",
 };
+const FORECAST_DATA = "https://forecasteagle.com/data/rrfs/";
+const FORECAST_ATTR = 'Forecast: NOAA RRFS via <a href="https://forecasteagle.com/rrfs/conus/refc">Forecast Eagle</a>';
+const FORECAST_NAME = "RRFS forecast";
+const FORECAST_STEPS = [15, 30, 60];
+const FORECAST_TIMEOUT = 15000;
+const FORECAST_REFRESH = 10 * 60000;
+const FORECAST_AHEAD = 4;
+const FORECAST_TITLE = "Forecast radar (model prediction)";
+const leadText = (min) => "+" + Math.floor(min / 60) + ":" + String(min % 60).padStart(2, "0");
+const forecastLabel = (lead, time) => leadText(lead) + " · " + time + " · " + FORECAST_NAME;
+const forecastPath = (p) => typeof p === "string" && /^[\w./-]+$/.test(p) && !p.includes("..") && !p.startsWith("/");
+
+async function forecastFetch(url, kind, outer) {
+  const ac = new AbortController();
+  const stop = () => ac.abort();
+  outer?.addEventListener("abort", stop);
+  const timer = setTimeout(stop, FORECAST_TIMEOUT);
+  let err;
+  try {
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 400 * i));
+      if (ac.signal.aborted) throw err || new Error("Forecast timed out");
+      let r;
+      try {
+        r = await fetch(url, { cache: kind === "json" ? "no-cache" : "default", signal: ac.signal });
+        if (r.ok) return await r[kind]();
+      } catch (e) {
+        if (ac.signal.aborted) throw e;
+        err = e;
+        continue;
+      }
+      err = new Error("Forecast HTTP " + r.status);
+      if (r.status < 500 && r.status !== 429) break;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", stop);
+  }
+}
+
+function forecastFrames(cat, cfg, now) {
+  const field = cat.fields?.refc;
+  const cycle = Date.parse(cat.cycle_iso);
+  const b = cat.bounds;
+  if (cat.raster?.projection !== "EPSG:3857" || !Array.isArray(field?.frames) || !Number.isFinite(cycle) || !forecastPath(cat.base)
+    || !Array.isArray(b) || b.length !== 4 || !b.every(Number.isFinite)) throw new Error("Unexpected forecast catalog");
+  const cadence = (field.cadence_min || cat.step_min || 15) * 60000;
+  const all = field.frames.filter((f) => Number.isFinite(f.t) && forecastPath(f.png)).sort((x, y) => x.t - y.t)
+    .map((f) => ({ t: f.t, time: new Date(cycle + f.t * 60000), url: FORECAST_DATA + cat.base + "/" + f.png }));
+  const first = all.find((f) => +f.time >= now - cadence / 2);
+  if (!first) throw new Error("Forecast has expired");
+  const frames = all.filter((f) => f.t >= first.t && (f.t - first.t) % cfg.forecast_step_minutes === 0 && f.t - first.t <= cfg.forecast_hours * 60)
+    .map((f) => ({ ...f, lead: f.t - first.t }));
+  return { frames, bounds: L.latLngBounds([b[1], b[0]], [b[3], b[2]]) };
+}
+
+class ForecastStore {
+  constructor() { this.blobs = new Map(); this.bitmaps = new Map(); this.ac = new AbortController(); }
+  blob(url) {
+    let p = this.blobs.get(url);
+    if (!p) {
+      p = forecastFetch(url, "blob", this.ac.signal);
+      p.catch(() => { if (this.blobs.get(url) === p) this.blobs.delete(url); });
+      this.blobs.set(url, p);
+    }
+    return p;
+  }
+  bitmap(url) {
+    let e = this.bitmaps.get(url);
+    if (!e) {
+      e = { img: null };
+      e.ready = this.blob(url).then((b) => createImageBitmap(b)).then((img) => {
+        if (this.bitmaps.get(url) !== e) { img.close(); return null; }
+        e.img = img;
+        return img;
+      });
+      e.ready.catch(() => { if (this.bitmaps.get(url) === e) this.bitmaps.delete(url); });
+      this.bitmaps.set(url, e);
+    }
+    return e.ready;
+  }
+  peek(url) { return this.bitmaps.get(url)?.img || null; }
+  keep(urls) {
+    for (const [url, e] of this.bitmaps) if (!urls.includes(url)) { e.img?.close(); this.bitmaps.delete(url); }
+  }
+  clear() { this.ac.abort(); this.keep([]); this.blobs.clear(); }
+}
+
+const ForecastLayer = L.Layer.extend({
+  options: { attribution: FORECAST_ATTR, pane: "forecast" },
+  onAdd(map) {
+    this._canvas = L.DomUtil.create("canvas", "forecast-frame leaflet-zoom-animated", map.getPane(this.options.pane));
+    this._canvas.style.opacity = this._opacity ?? 1;
+    this._reset();
+  },
+  onRemove() { this._canvas.remove(); this._canvas = null; },
+  getEvents() { return { moveend: this._reset, resize: this._reset, viewreset: this._reset, zoomanim: this._animateZoom }; },
+  setOpacity(o) { this._opacity = o; if (this._canvas) this._canvas.style.opacity = o; },
+  setImage(img, bounds) { this._img = img; this._bounds = bounds; if (this._canvas) this._draw(); },
+  _reset() {
+    const map = this._map, size = map.getSize(), pad = size.multiplyBy(0.25).round();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    this._origin = map.containerPointToLayerPoint(pad.multiplyBy(-1));
+    this._size = size.add(pad.multiplyBy(2));
+    this._center = map.getCenter(); this._zoom = map.getZoom(); this._dpr = dpr;
+    const c = this._canvas;
+    c.width = Math.max(1, Math.round(this._size.x * dpr)); c.height = Math.max(1, Math.round(this._size.y * dpr));
+    c.style.width = this._size.x + "px"; c.style.height = this._size.y + "px";
+    L.DomUtil.setPosition(c, this._origin);
+    this._draw();
+  },
+  _animateZoom(e) {
+    const map = this._map, scale = map.getZoomScale(e.zoom, this._zoom);
+    const viewHalf = map.getSize().multiplyBy(0.5);
+    const current = map.project(this._center, e.zoom);
+    const topLeftOffset = this._origin.subtract(map.containerPointToLayerPoint([0, 0]));
+    const offset = viewHalf.multiplyBy(-scale).add(current).subtract(map._getNewPixelOrigin(e.center, e.zoom)).add(topLeftOffset.multiplyBy(scale));
+    L.DomUtil.setTransform(this._canvas, offset, scale);
+  },
+  _draw() {
+    const c = this._canvas, ctx = c.getContext("2d");
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, c.width, c.height);
+    const img = this._img;
+    if (!img || !img.width) return;
+    const map = this._map;
+    const at = (ll) => map.project(ll).subtract(map.getPixelOrigin()).subtract(this._origin);
+    const a = at(this._bounds.getNorthWest()), z = at(this._bounds.getSouthEast());
+    const x0 = Math.max(0, a.x), y0 = Math.max(0, a.y), x1 = Math.min(this._size.x, z.x), y1 = Math.min(this._size.y, z.y);
+    if (x1 <= x0 || y1 <= y0) return;
+    const sx = img.width / (z.x - a.x), sy = img.height / (z.y - a.y);
+    ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, (x0 - a.x) * sx, (y0 - a.y) * sy, (x1 - x0) * sx, (y1 - y0) * sy, x0, y0, x1 - x0, y1 - y0);
+  },
+});
 
 function initials(name) { return (name || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join(""); }
 function esc(t) { return String(t).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]); }
@@ -335,6 +495,15 @@ class MapOverlayCard extends HTMLElement {
         { type: "grid", name: "", schema: [
           { name: "traffic_refresh_minutes", selector: { number: { min: 1, max: 60, mode: "box" } } },
           { name: "radar_refresh_minutes", selector: { number: { min: 2, max: 60, mode: "box" } } },
+        ] },
+        { type: "expandable", name: "", title: "Forecast radar", schema: [
+          { name: "forecast_button", selector: { boolean: {} } },
+          { type: "grid", name: "", schema: [
+            { name: "forecast_hours", selector: { number: { min: 1, max: 18, step: 1, mode: "box" } } },
+            { name: "forecast_step_minutes", selector: { select: { mode: "dropdown", options: [
+              ...FORECAST_STEPS.map((v) => ({ value: String(v), label: v + " min" })),
+            ] } } },
+          ] },
         ] },
         { type: "expandable", name: "", title: "Overlays on at start", schema: [
           { name: "show_radar", selector: { boolean: {} } },
@@ -600,6 +769,7 @@ class MapOverlayCard extends HTMLElement {
     this._fitRo = new ResizeObserver(() => {
       const barH = this._bar.offsetHeight + "px";
       if (wrap.style.getPropertyValue("--moc-bar-h") !== barH) wrap.style.setProperty("--moc-bar-h", barH);
+      this._placeForecastCtl();
       cancelAnimationFrame(this._fitFrame);
       this._fitFrame = requestAnimationFrame(() => this._fitPanel());
     });
@@ -720,11 +890,18 @@ class MapOverlayCard extends HTMLElement {
     this._frames = []; // {time: Date, layer}
     this._idx = 0;
     this._lastUpdate = new Date();
+    this._forecastOn = false; this._forecast = null; this._fIdx = 0; this._fDown = false; this._fBtn = this._fCtl = null;
+    if (c.forecast_button) {
+      const pane = map.createPane("forecast"); pane.style.zIndex = 350; pane.style.pointerEvents = "none";
+      this._fLayer = new ForecastLayer();
+      map.on("resize", () => this._placeForecastCtl());
+    }
     this._buildPanel(root.querySelector(".panel"));
     this._show(this._idx);
     root.querySelector(".recenter").addEventListener("click", () => map.setView(this._center() || center, c.zoom));
 
     this._refreshFrames();
+    if (c.forecast_button) { this._loadForecast(); this._fTimer = setInterval(() => this._loadForecast(), FORECAST_REFRESH); }
     this._refreshTimer = setInterval(() => this._refreshFrames(true), c.radar_refresh_minutes * 60000);
     this._updateHome();
     this._updatePeople();
@@ -738,6 +915,9 @@ class MapOverlayCard extends HTMLElement {
     this._radarGen = (this._radarGen || 0) + 1;
     this._radarAbort?.abort(); this._radarAbort = null;
     clearTimeout(this._handoffTimer); this._handoffTimer = null;
+    clearInterval(this._fTimer); clearTimeout(this._fFlash); cancelAnimationFrame(this._fPlace); this._fAbort?.abort(); this._fStore?.clear();
+    this._fTimer = this._fFlash = this._fAbort = this._fStore = this._forecast = this._fCatalog = this._fShown = this._fLayer = this._fBtn = this._fCtl = null;
+    this._forecastOn = this._fDown = false;
     clearInterval(this._refreshTimer); clearInterval(this._animTimer); clearInterval(this._trafficTimer);
     clearInterval(this._quakeTimer); this._quakeTimer = null; this._quakeLayer = null; this._quakes = new Map();
     this._refreshTimer = this._animTimer = this._trafficTimer = null;
@@ -769,17 +949,37 @@ class MapOverlayCard extends HTMLElement {
     p = host;
     this._timeEl.remove(); p.insertBefore(this._timeEl, grp);
     const s = document.createElement("span"); s.className = "sep"; p.appendChild(s);
-    btn("Radar", this._radarOn, () => { this._radarOn = !this._radarOn; this._show(this._idx); return this._radarOn; });
+    this._radarBtn = btn("Radar", this._radarOn, () => {
+      if (this._forecastOn) { this._setForecast(false, true); return true; }
+      this._radarOn = !this._radarOn; this._show(this._idx); return this._radarOn;
+    });
+    if (c.forecast_button) this._fBtn = btn("Forecast", false, () => { if (this._fDown) { this._flashForecastDown(); return false; } this._setForecast(!this._forecastOn); return this._forecastOn; }, FORECAST_TITLE);
+    this._fBtn?.classList.add("forecast");
     if (this._flow) btn("Flow", c.show_flow, () => this._toggle(this._flow), "TomTom traffic flow");
     if (this._inc) btn("Incidents", c.show_incidents, () => this._toggle(this._inc), "TomTom traffic incidents");
     btn("People", c.show_people, () => this._toggle(this._peopleLayer), "People and zones");
     btn("Quakes", c.show_quakes, () => this._toggle(this._quakeLayer), "Earthquakes (USGS, last 24 h)");
+    if (c.forecast_button) {
+      const f = (this._fCtl = document.createElement("div")); f.className = "fctl" + (c.dark ? " dark" : ""); f.hidden = true;
+      f.innerHTML = `<span class="span">Forecast time</span><button type="button" title="Previous forecast frame" aria-label="Previous forecast frame">◀</button><span class="span">Now</span><input type="range" min="0" max="0" step="1" value="0" aria-label="Forecast time"><span class="span end"></span><button type="button" title="Next forecast frame" aria-label="Next forecast frame">▶</button>`;
+      const [prev, next] = f.querySelectorAll("button");
+      prev.addEventListener("click", () => this._stepForecast(this._fIdx - 1));
+      next.addEventListener("click", () => this._stepForecast(this._fIdx + 1));
+      this._fRange = f.querySelector("input");
+      this._fEnd = f.querySelector(".end");
+      this._fRange.addEventListener("input", () => this._stepForecast(Number(this._fRange.value)));
+      this._wrap.appendChild(f);
+    }
   }
 
   _buildTime() {
     const auto = this._config.radar_source === "auto";
     const sources = auto ? Object.values(RADAR_NAMES).map((n) => ` · ${n}`) : [""];
     const samples = ["Radar loading…", "Radar unavailable"];
+    if (this._config.forecast_button) {
+      samples.push("Forecast loading…", "Forecast unavailable");
+      for (const t of TIME_SAMPLES) samples.push(forecastLabel(18 * 60 + 45, t));
+    }
     for (const t of TIME_SAMPLES) {
       samples.push("Updated " + t);
       for (const who of sources) samples.push(t + " (latest)" + who);
@@ -792,7 +992,163 @@ class MapOverlayCard extends HTMLElement {
     return el;
   }
 
-  _timeStatus(text) { if (this._timeText) this._timeText.textContent = text; }
+  _timeStatus(text) { if (this._timeText && !this._forecastOn && !this._fFlash) this._timeText.textContent = text; }
+
+  async _loadForecast() {
+    this._fAbort?.abort();
+    const ac = (this._fAbort = new AbortController());
+    const timer = setTimeout(() => ac.abort(), FORECAST_TIMEOUT);
+    try {
+      const latest = await forecastFetch(FORECAST_DATA + "conus/latest.json", "json", ac.signal);
+      if (!forecastPath(latest?.catalog) || !latest.latest_cycle) throw new Error("Unexpected forecast index");
+      let cat = this._fCatalog;
+      if (!cat || cat.cycle !== latest.latest_cycle) cat = await forecastFetch(FORECAST_DATA + latest.catalog, "json", ac.signal);
+      if (this._fAbort !== ac || !this._map) return;
+      const next = forecastFrames(cat, this._config, Date.now());
+      const cur = this._forecastOn ? this._forecast?.frames[this._fIdx]?.time : null;
+      this._fCatalog = cat;
+      this._forecast = next;
+      this._fIdx = cur ? next.frames.reduce((b, f, i) => (Math.abs(f.time - cur) < Math.abs(next.frames[b].time - cur) ? i : b), 0) : 0;
+      this._setForecastDown(false);
+      if (this._forecastOn) this._showForecast(this._fIdx);
+    } catch (e) {
+      if (this._fAbort !== ac || !this._map) return;
+      this._forecastFailed(e);
+    } finally { clearTimeout(timer); }
+  }
+
+  _forecastFailed(e) {
+    console.warn("map-overlay-card: forecast failed", e);
+    this._forecast = null;
+    this._setForecastDown(true);
+  }
+
+  _setForecastDown(down) {
+    this._fDown = down;
+    if (!this._fBtn) return;
+    this._fBtn.classList.toggle("down", down);
+    this._fBtn.setAttribute("aria-disabled", String(down));
+    this._fBtn.title = down ? "Forecast unavailable" : FORECAST_TITLE;
+    if (down && this._forecastOn) { this._setForecast(false); this._flashForecastDown(); }
+  }
+
+  _flashForecastDown() {
+    clearTimeout(this._fFlash);
+    this._timeText.textContent = "Forecast unavailable";
+    this._fFlash = setTimeout(() => { this._fFlash = null; if (this._map) this._show(this._idx); }, 4000);
+  }
+
+  _radarAttribution(on) {
+    const attr = this._map.attributionControl;
+    this._map.eachLayer((l) => {
+      if (!l._mocAttr) return;
+      if (on) attr.addAttribution(l._mocAttr); else attr.removeAttribution(l._mocAttr);
+    });
+  }
+
+  _setForecast(on, radarOn) {
+    if (on === this._forecastOn || !this._map) return;
+    if (on) {
+      clearTimeout(this._fFlash); this._fFlash = null;
+      this._radarBefore = this._radarOn;
+      this._radarOn = false;
+      this._thawRadar();
+      this._show(this._idx);
+      this._radarAttribution(false);
+      this._forecastOn = true;
+      this._hold = false;
+      this._fIdx = 0;
+      if (this._fCatalog) {
+        try { this._forecast = forecastFrames(this._fCatalog, this._config, Date.now()); }
+        catch (e) { this._forecastFailed(e); return; }
+      }
+      this._fStore = this._fStore || new ForecastStore();
+      this._fLayer.setOpacity(this._opacity);
+      this._fLayer.addTo(this._map);
+    } else {
+      this._map.removeLayer(this._fLayer);
+      this._fLayer.setImage(null, null);
+      this._fShown = null;
+      this._fStore?.keep([]);
+      this._forecastOn = false;
+      this._radarAttribution(true);
+      this._radarOn = radarOn ?? this._radarBefore;
+      this._show(this._idx);
+      this._restartAnim();
+    }
+    this._radarBtn.classList.toggle("on", this._radarOn);
+    this._fBtn.classList.toggle("on", on);
+    this._fCtl.hidden = !on;
+    if (on) { this._showForecast(0); this._placeForecastCtl(); this._restartAnim(); }
+  }
+
+  _placeForecastCtl() {
+    const f = this._fCtl;
+    if (!f || f.hidden || !this._map) return;
+    cancelAnimationFrame(this._fPlace);
+    this._fPlace = requestAnimationFrame(() => {
+      if (this._fCtl !== f || f.hidden || !this._map) return;
+      f.style.bottom = "";
+      const a = this._map.attributionControl.getContainer()?.getBoundingClientRect();
+      const r = f.getBoundingClientRect();
+      if (a?.width && r.right > a.left && r.bottom > a.top - 4) {
+        const lift = r.bottom - a.top + 6;
+        f.style.bottom = (parseFloat(getComputedStyle(f).bottom) + lift) + "px";
+      }
+    });
+  }
+
+  _stepForecast(i) {
+    if (!this._forecast || !this._forecastOn) return;
+    if (this._playing) { this._playing = false; this._playBtn.textContent = "▶"; clearInterval(this._animTimer); this._animTimer = null; }
+    this._showForecast(Math.max(0, Math.min(this._forecast.frames.length - 1, i)));
+  }
+
+  _showForecast(i) {
+    this._radarCtl.style.display = "";
+    this._fLayer.setOpacity(this._opacity);
+    if (!this._forecast) { this._timeText.textContent = "Forecast loading…"; return; }
+    const { frames, bounds } = this._forecast;
+    this._fIdx = Math.max(0, Math.min(frames.length - 1, i));
+    const f = frames[this._fIdx];
+    const next = frames[(this._fIdx + 1) % frames.length];
+    const store = this._fStore;
+    this._timeText.textContent = forecastLabel(f.lead, formatTime(f.time));
+    this._fRange.max = String(frames.length - 1);
+    this._fRange.value = String(this._fIdx);
+    this._fEnd.textContent = leadText(frames.at(-1).lead);
+    const paint = (img) => {
+      if (!img || !this._forecastOn || this._fStore !== store || this._forecast?.frames[this._fIdx] !== f) return;
+      this._fShown = f.url;
+      this._fLayer.setImage(img, bounds);
+      store.keep([f.url, next.url]);
+      if (next !== f) store.bitmap(next.url).catch(() => {});
+    };
+    store.keep([f.url, next.url, this._fShown]);
+    const img = store.peek(f.url);
+    if (img) paint(img);
+    else store.bitmap(f.url).then(paint, (e) => {
+      if (this._forecastOn && this._fStore === store && this._forecast?.frames[this._fIdx] === f) this._forecastFailed(e);
+    });
+    for (let k = 1; k <= FORECAST_AHEAD && k < frames.length; k++) store.blob(frames[(this._fIdx + k) % frames.length].url).catch(() => {});
+  }
+
+  _tickForecast() {
+    const frames = this._forecast?.frames;
+    if (!frames?.length) return;
+    const last = frames.length - 1;
+    if (this._fIdx === last && !this._hold) { this._hold = true; return; }
+    const to = this._fIdx >= last ? 0 : this._fIdx + 1;
+    if (!this._fStore.peek(frames[to].url)) {
+      if (this._fShown === frames[this._fIdx].url) {
+        const store = this._fStore, target = frames[to];
+        store.bitmap(target.url).catch((e) => { if (this._forecastOn && this._fStore === store) this._forecastFailed(e); });
+      }
+      return;
+    }
+    this._hold = false;
+    this._showForecast(to);
+  }
 
   _toggle(layer) { if (this._map.hasLayer(layer)) { this._map.removeLayer(layer); return false; } layer.addTo(this._map); return true; }
 
@@ -923,6 +1279,15 @@ class MapOverlayCard extends HTMLElement {
   _hours(source) { return Math.min(this._config.radar_hours, SOURCE_MAX_HOURS[source] || 24); }
 
   _makeLayer(f, source) {
+    const layer = this._radarLayer(f, source);
+    if (this._config.forecast_button) {
+      layer._mocAttr = RADAR_ATTR[source];
+      layer.getAttribution = () => (this._forecastOn ? undefined : layer._mocAttr);
+    }
+    return layer;
+  }
+
+  _radarLayer(f, source) {
     const common = { opacity: 0, zIndex: 400 };
     if (source === "rainviewer") {
       return sharpRadarLayer(L.tileLayer(f.url, { ...common, maxNativeZoom: 7, maxZoom: 19, tileSize: 256, attribution: RADAR_ATTR.rainviewer }));
@@ -1033,6 +1398,12 @@ class MapOverlayCard extends HTMLElement {
   }
 
   _show(i) {
+    if (this._forecastOn) {
+      if (this._frames.length) this._idx = Math.min(i, this._frames.length - 1);
+      this._frames.forEach((f) => f.layer.setOpacity(0));
+      this._showForecast(this._fIdx);
+      return;
+    }
     if (this._radarCtl) this._radarCtl.style.display = this._radarOn ? "" : "none";
     if (!this._radarOn && this._timeEl) {
       // Radar off: show when the map/traffic was last updated instead of a radar frame time.
@@ -1042,7 +1413,7 @@ class MapOverlayCard extends HTMLElement {
     this._idx = i;
     this._frames.forEach((f, j) => f.layer.setOpacity(this._radarOn && j === i ? this._opacity : 0));
     const f = this._frames[i];
-    if (this._timeEl && this._radarOn) {
+    if (this._timeEl && this._radarOn && !this._fFlash) {
       const who = this._config.radar_source === "auto" && this._radarShown ? ` · ${RADAR_NAMES[this._radarShown]}` : "";
       this._timeText.textContent = formatTime(f.time) + (i === this._frames.length - 1 ? " (latest)" : "") + who;
     }
@@ -1051,6 +1422,10 @@ class MapOverlayCard extends HTMLElement {
   _restartAnim() {
     clearInterval(this._animTimer); this._animTimer = null;
     if (!this._map) return;
+    if (this._forecastOn) {
+      if (this._playing) this._animTimer = setInterval(() => this._tickForecast(), this._frameMs);
+      return;
+    }
     if (this._playing) {
       this._animTimer = setInterval(() => {
         if (!this._frames.length) return;
@@ -1079,20 +1454,22 @@ class MapOverlayCard extends HTMLElement {
 // saved config stays minimal and never gains home coordinates unless the pin is set.
 const FORM_DEFAULT_KEYS = ["zoom", "height", "radar_source", "radar_detail_source", "radar_hours", "radar_step_minutes", "radar_opacity",
   "traffic_refresh_minutes", "radar_refresh_minutes", "show_radar", "show_flow", "show_incidents", "show_people",
-  "show_zones", "show_quakes", "quake_min_magnitude", "quake_refresh_minutes", "quake_units", "full_height", "dark", "autoplay", "show_home_marker", "radar_smoothing"];
+  "show_zones", "show_quakes", "quake_min_magnitude", "quake_refresh_minutes", "quake_units", "full_height", "dark", "autoplay", "show_home_marker", "radar_smoothing", "forecast_button", "forecast_hours", "forecast_step_minutes"];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function formData(config) {
   const d = {};
   for (const k of FORM_DEFAULT_KEYS) d[k] = DEFAULTS[k];
   d.tomtom_key = "";
   const out = { ...d, ...config };
+  out.forecast_step_minutes = String(out.forecast_step_minutes);
   // YAML latitude/longitude: show them on the pin instead of the home location.
   if (!config.location && typeof config.latitude === "number" && typeof config.longitude === "number") out.location = { latitude: config.latitude, longitude: config.longitude };
   return out;
 }
 function formToConfig(orig, data) {
   const out = { ...orig };
-  for (const [k, v] of Object.entries(data)) {
+  for (let [k, v] of Object.entries(data)) {
+    if (k === "forecast_step_minutes" && typeof v === "string" && v !== "") v = Number(v);
     const had = Object.prototype.hasOwnProperty.call(orig, k);
     const empty = v === undefined || v === null || (Array.isArray(v) && !v.length) || (k === "location" && !(v && typeof v.latitude === "number"));
     if (empty) { if (had && k !== "tomtom_key") delete out[k]; continue; }

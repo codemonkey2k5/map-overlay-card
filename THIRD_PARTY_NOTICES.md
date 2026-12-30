@@ -41,3 +41,4 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - Traffic: TomTom Traffic raster tiles (your own API key, TomTom terms apply).
 - Earthquakes: U.S. Geological Survey (USGS) Earthquake Hazards Program real-time GeoJSON feeds (US government data, public domain; courtesy of USGS).
 - Radar: NOAA nowCOAST (US government, public domain), Iowa Environmental Mesonet NEXRAD composites, RainViewer public API (attribution required).
+- Forecast radar: NOAA RRFS model output rendered by Forecast Eagle (forecasteagle.com).

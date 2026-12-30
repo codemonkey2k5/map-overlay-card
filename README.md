@@ -7,6 +7,7 @@ A Home Assistant dashboard card that puts traffic, weather radar, people and ear
 ## What it does
 
 - Animated weather radar with play/pause, speed and opacity (NOAA nowCOAST, Iowa Mesonet NEXRAD, RainViewer, or automatic; no API key needed)
+- Optional Forecast button that plays NOAA RRFS simulated radar for the continental US, up to 18 hours ahead
 - Live traffic flow and incidents from TomTom (free API key required)
 - People and device trackers as name pills with their name and picture (you can override both)
 - Earthquakes from the last 24 hours (USGS), colored by magnitude, with full details on tap
@@ -98,6 +99,9 @@ In a sections view the card starts full width and fills the screen height (**Ful
 | Radar history (h) | `radar_hours` | 3 | Loop length; max nowCOAST 8, NEXRAD 24, RainViewer 2 |
 | Frame step (min) | `radar_step_minutes` | 10 | Minutes between frames |
 | Radar opacity | `radar_opacity` | 0.6 | 0 to 1 |
+| Forecast button | `forecast_button` | off | Adds a Forecast button next to Radar. Turning it on turns radar off |
+| Forecast ahead (h) | `forecast_hours` | 18 | Hours of forecast to show, 1-18 |
+| Forecast step | `forecast_step_minutes` | 15 | 15, 30 or 60 minutes between forecast frames |
 | Autoplay radar | `autoplay` | on | Start the loop by itself |
 | Smooth NEXRAD | `radar_smoothing` | off | Softens blocky NEXRAD cells |
 | Radar refresh (min) | `radar_refresh_minutes` | 5 | How often to look for new frames |
@@ -131,6 +135,7 @@ quake_radius: 300
 - Base map: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors
 - Traffic: [TomTom Traffic API](https://developer.tomtom.com/traffic-api/documentation)
 - Radar: [NOAA nowCOAST](https://nowcoast.noaa.gov/), [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/) (NEXRAD), [RainViewer](https://www.rainviewer.com/api.html)
+- Forecast radar: NOAA RRFS via [Forecast Eagle](https://forecasteagle.com/rrfs/conus/refc)
 - Earthquakes: [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php)
 
 License: MIT
